@@ -35,6 +35,8 @@ struct BenchOptions
     int token_budget{0};
     int max_num_seqs{0};
     int waiting_reserve{0};
+    bool overcommit{false};
+    bool adaptive_admission{false};
     std::string workload{"zipf"};
     int num_requests{80};
     int sessions{8};
@@ -273,6 +275,8 @@ static BenchResult run_once(const BenchOptions& opt, const std::vector<ReqSpec>&
     scfg.enable_chunked_prefill = opt.chunked_prefill;
     scfg.max_num_seqs = opt.max_num_seqs;
     scfg.waiting_token_reserve = opt.waiting_reserve;
+    scfg.enable_overcommit = opt.overcommit;
+    scfg.enable_adaptive_admission = opt.adaptive_admission;
     Scheduler sched(mgr, scfg);
     sched.set_sampler(fake_sample);
 
@@ -493,6 +497,10 @@ static void usage(const char* argv0)
     printf("  --budget N                              max_num_batched_tokens when chunked=on\n");
     printf("  --max-seqs N                            max_num_seqs limit (0=unlimited)\n");
     printf("  --reserve N                             waiting_token_reserve (default: 0)\n");
+    printf("  --overcommit <on|off>                   admit by preempting running tail instead of blocking\n");
+    printf("                                          (needs --max-seqs N > 0; default: off)\n");
+    printf("  --adaptive-admission <on|off>           shrink this step's chunk to fit instead of\n");
+    printf("                                          refusing the request (default: off)\n");
     printf("  --requests N                            requests for sysprompt/zipf/mixed (default: 80)\n");
     printf("  --sessions N                            sessions for chat (default: 8)\n");
     printf("  --turns N                               turns per session for chat (default: 6)\n");
@@ -549,6 +557,16 @@ int main(int argc, char** argv)
             opt.max_num_seqs = std::atoi(next_arg());
         else if(std::strcmp(argv[i], "--reserve") == 0)
             opt.waiting_reserve = std::atoi(next_arg());
+        else if(std::strcmp(argv[i], "--overcommit") == 0)
+        {
+            const char* p = next_arg();
+            opt.overcommit = (std::strcmp(p, "off") != 0);
+        }
+        else if(std::strcmp(argv[i], "--adaptive-admission") == 0)
+        {
+            const char* p = next_arg();
+            opt.adaptive_admission = (std::strcmp(p, "off") != 0);
+        }
         else if(std::strcmp(argv[i], "--workload") == 0)
             opt.workload = next_arg();
         else if(std::strcmp(argv[i], "--requests") == 0)

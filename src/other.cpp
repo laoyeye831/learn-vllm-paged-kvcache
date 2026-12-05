@@ -68,6 +68,7 @@ bool prefill(const std::vector<int>& prompt_tokens, Request& request, BlockManag
     }
     request.sequence_length = N;
     request.num_computed_tokens = N;
+    request.num_prompt_tokens = N; // 首次 prefill：prompt 长度此刻固定
     request.num_cached_blocks = matched_blocks_num;
 
     // 把未命中的满块注册进缓存
@@ -130,6 +131,9 @@ bool prefill_chunk(Request& request, int num_new_tokens, BlockManager& manager,
         }
         request.sequence_length = new_len;
         request.num_computed_tokens = new_len;
+        // prompt 长度只在首次 prefill 时固定；抢占后的重算（num_computed_tokens 已归零，
+        // 但 all_tokens 含已生成 token）不能覆盖它，否则 decode token 会被误判成 prompt
+        if(request.num_prompt_tokens == 0) request.num_prompt_tokens = total_tokens;
         request.num_cached_blocks = matched_blocks_num;
 
         // 把本 chunk 刚刚写满的块登记进前缀缓存
@@ -262,6 +266,14 @@ void append_token(BlockManager& manager, Request& request, int token)
     {
         manager.register_block(request, request.num_cached_blocks);
     }
+}
+
+// 调度器专用的采样提交：只把 token 登记进 all_tokens，**不**推进已计算长度。
+// KV 计算推迟到下一步，届时它自然成为 1 token 的 chunk（num_pending_tokens() == 1），
+// 于是 prefill 与 decode 共用同一条调度/计算路径。这是 vLLM v1 的做法。
+void commit_sampled_token(Request& request, int token)
+{
+    if(token >= 0) request.all_tokens.push_back(token);
 }
 
 Request fork_sequence(Request& father_request, BlockAllocator& allocator)

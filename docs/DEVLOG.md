@@ -200,3 +200,117 @@
 - **抢占次数由容量决定，不由缓存决定**。`prefix on/off` 在同档容量下逐 seed 抢占次数完全相同（`2/2/3`、`2/1/2`、`0/1/0`）。原因是准入控制本来就**拒绝超额准入**（`block_needed + watermark > num_free` 就 `break`），抢占只在池子被运行中请求精确耗尽时才触发。所以缓存改变的是重算的**代价**（`pfill%`），不是重算的**次数**。想把「缓存降低抢占」当成结论会是错的。
 
 **遗留**：Phase 1 才铺满四维矩阵（含 `mixed` 阴性对照与 5 seed）、出图、写 `docs/BENCHMARKS.md`。当前 Phase 0 已证明口径可用，可以继续。另注：`--watermark-ratio 0` 是**故意的**，水位的作用本就是避免抢占，要观测抢占机制本身就不能给安全余量；宽松档 peak 仅 ~37%，水位取值不影响该档结果。
+---
+
+## Day 12（v0.4.3：超额准入 Overcommit）
+
+**目标**：Phase 0 发现「抢占次数在 prefix on/off 下完全相同」，一度以为要靠超额准入（空闲块不足时抢占 running 队尾，而不是把新请求挡回 waiting）把这条对比轴救活。本日实现它，并验证这个假设成立与否。
+
+**产出**：`SchedulerConfig::enable_overcommit`、`preempt()` 改为返回牺牲者并可跳过本步刚准入的请求、新增 `scrub_scheduled()`；bench 增加 `--overcommit on|off`；两个回归测试。默认**关闭**。
+
+### 实现中撞到的两个真问题
+
+- **阶段三抢占会抢到本步已进 batch 的请求**。阶段二为 decode 调用 `append_slot()` 后，请求已在 `output.decode_reqs` 里；阶段三为准入新请求抢占它，`release()` 清空 `block_table` 与 `sequence_length`，随后 `execute_locked()` 仍会对它 `append_token()`——`all_tokens.size() != sequence_length` 导致该 token 不被追加，但 `num_generated_tokens++` 照常，token 流缺一个。修法是抢占后调用 `scrub_scheduled()` 把它从 `decode_reqs` / `prefill_reqs` 里摘掉，并回退对应的 token 计数。`release()` 本身会 `dec_ref` 掉 `append_slot` 刚分配的块，所以不需要额外回滚块表。
+- **第一版实现是死代码**。最初用「跳过本步已调度请求」的 skip 集合，结果阶段三永远找不到合法牺牲者：阶段三只在阶段二**没发生**抢占时执行，而这个前提等价于「所有 running 都被调度成功」，于是 skip 集合恰好等于整个 running。表现为 `--overcommit on` 与 `off` 输出逐字节相同。改用「抢占后摘出 batch」而不是「不敢抢」，功能才真正生效。
+
+### 结论：假设被证伪
+
+`chat`、`bs=16`、`watermark=0`、`--max-seqs 8`、3 seed 平均：
+
+| 容量 | prefix | overcommit | 抢占次数 | `pfill%` | 吞吐 (tok/s) |
+|---:|---|---|---:|---:|---:|
+| 1024 | off | off | 2 | 105.0% | 230 |
+| 1024 | off | on | 86 | 319.5% | 98 |
+| 1024 | on | off | 2 | 87.6% | 257 |
+| 1024 | on | on | 85 | 262.3% | 116 |
+| 768 | off | on | 193 | 594.3% | 55 |
+| 768 | on | on | 187 | 470.7% | 68 |
+
+- **作为调度策略是负优化**：重算放大率 `87.6% → 262.3%`，吞吐腰斩。池子本来就饱和，多准入不产生容量，只是把「等待」换成「丢弃 + 重算」。
+- **作为测量工具也没救活那条轴**：抢占**次数**在 prefix on/off 下依旧相同（85 vs 86、187 vs 193）。再次印证 Phase 0 的判断——次数由块稀缺事件决定，不由缓存决定。
+- **它放大的是代价差**：overcommit 下 `594.3 → 470.7`（省 123.6 个百分点），不开时只省 9.6 个百分点。因为重算才是前缀缓存真正兑付的地方。
+
+**决策**：`enable_overcommit` 保留为 opt-in 实验开关，默认关闭。真正该主推的指标是 `pfill%` 而不是抢占计数。同时把「naive 超额准入会劣化 2–3 倍」当作正面结论写进文档——这正是真实调度器必须避免的失败模式，也解释了 vLLM v1 为什么不靠无脑超额准入换吞吐。
+---
+
+## Day 13（v0.4.4：统一调度单元 + 自适应准入）
+
+**目标**：落地 vLLM v1 的两条结构改动 ——（1）把 decode 变成"1 token 的 chunk"，彻底消掉 prefill/decode 双分支；（2）把准入的块需求从"整条前缀 + 完整 chunk"压缩到"整条前缀 + 最小可装 chunk"。
+
+### 改动一：统一 `num_scheduled_tokens`
+
+原本卡住的地方：只要"采样即计算"，decode 的待算 token 数就是 0，必须靠 `is_prefill_done()` 判断走哪个分支。真正的解法是把**采样和计算拆开**：
+
+- `commit_sampled_token()` 只把 token 追加进 `all_tokens`，不推进 `num_computed_tokens`；
+- 于是 `num_pending_tokens() = all_tokens.size() - num_computed_tokens` 对 decode 天然等于 1；
+- 下一步它就是一个 1 token 的 chunk，与 prefill 续算走完全相同的 `prefill_chunk()`。
+
+副产物：
+- `Request::num_prompt_tokens` 记录原始 prompt 长度（首次 prefill 固定，抢占重算不覆盖），用于把一次计算按位置拆成 prompt 部分与生成 token 部分；
+- `SchedulerOutput` 里 `prefill_reqs` + `decode_reqs` 合并为 `work`（统一的计算清单）+ `sample_reqs`（本步算完后可采样的请求）。`scrub_scheduled()` 只需从这两个列表里删，计数自动一致。
+
+**收益**（同一份 workload 前后对比）：`sysprompt` 24 块 off 的步数 `510 → 477`，`lru+prefix` `307 → 293`；`mixed` 关 chunked 的平均 TTFT `76.7ms → 68.7ms`；ITL p99 与所有命中率不变。原因很直接：**prefill 完成的那一步就能出首 token**，旧代码多花了一步做"预热"。
+
+**踩到的语义连锁**：三个测试和一处不变量断言写死了旧假设「首 token 必定晚于准入一步」，改为 `first_token_step >= admit_step`。这不是放宽检查，而是新模型下 TTFT 真的少一步。
+
+### 改动二：自适应准入
+
+先纠正上一轮的说法：**新准入请求不存在"增量块需求"** —— `block_table` 为空、命中块要重新 `inc_ref`，整个前缀必须一次性落地。真正可压缩的只有本步新算的 chunk。所以 `enable_adaptive_admission` 做的是"装不下时把 chunk 缩到装得下"，而不是"只算 delta"。
+
+实现里踩了一个坑：`shrink_to_fit()` 收缩 `chunk_new` 之后又调 `compute_need(match)` 重算需求，而后者会按预算把 `chunk_new` 重新放大，收缩白做（表现为开关 on/off 输出逐字节相同）。修法是把"给定 chunk 求块数"抽成 `need_for(match, chunk)`，收缩后用 `need_for(match, chunk_new)` 取值。
+
+**结果（chat, bs=16, watermark=0, max-seqs=8, chunked on, budget=128）**：
+
+| 容量 | adaptive | 抢占 | `pfill%` | `hitT%` | 吞吐 |
+|---:|---|---:|---:|---:|---:|
+| 768 | off | 9 | 97.1% | 12.4% | 231 |
+| 768 | on | 26 | 107.3% | 14.1% | 218 |
+| 512 | off | 20 | 103.4% | 18.3% | 194 |
+| 512 | on | 45 | 116.4% | 21.4% | 183 |
+| 384 | off | 27 | 105.0% | 17.8% | 162 |
+| 384 | on | 84 | 139.1% | 25.0% | 141 |
+
+它确实"做了它说的事"：步数少了、命中率甚至升高了。但抢占次数翻 2–3 倍，重算把收益吃干净。与 Day 12 的超额准入是同一个教训的低一级版本：**池子装不下工作集时，让工作更早开始只会制造更多待丢弃的工作。**
+
+**决策**：`enable_adaptive_admission` 保留为 opt-in，默认关闭。三条恒等式（`pfill%+hitT%=100`、`off ⇒ pfill%=100+wasted/ideal`、`waste%` 随 bs 单调）在重构后全部保持，偏差 ≤0.04（3 seed 平均的舍入），说明测量口径没有被重构污染。
+---
+
+## Day 14（v0.4.5 / 3a：决策输入快照）
+
+**目标**：为流水线化（把 `schedule()` 的决策移出 `state_mutex_`，与 `execute()` 重叠）做准备里风险最低的一步——把"决策依赖哪些状态"从散落在函数体各处的隐式读取，收敛成一份可枚举、可断言的快照。**不改线程模型，行为零变化。**
+
+**产出**：`RequestView` / `ScheduleSnapshot` + `take_snapshot_locked()` + 公开只读 `snapshot()`；`chunk_extra_blocks()` 改为只吃 `RequestView`；新增 `test_sched_snapshot_mirrors_live_state`；ARCHITECTURE 增加「读写集合清单」。
+
+### 为什么先做这一步而不是直接上双缓冲
+
+上一轮讨论里我列了 3b/3c 的三个正确性问题，其中第一个是「双缓冲不是两个 output，是两个 ownership」：CPU 写 buf[1] 时 GPU 正在读 buf[0]，而被共享的可变状态（`num_computed_tokens`、`block_table`、`hash_to_block_`）**必须**拆锁。但拆锁的前提是先知道"到底要保护什么"。当时这个答案是靠通读 `schedule_locked()` 得出的——不可枚举、不可验证，改一行代码就可能漏掉一项。
+
+所以 3a 的定位不是"性能优化"，而是**把隐式依赖变成显式契约**。
+
+### 实现要点
+
+- **时点**：快照在阶段一（清空收件箱）之后、阶段二之前取。此刻收件箱已空、等待队列就绪、running 尚未被本步改动，因此快照精确等于"决策应该看到的状态"。若在函数入口取，收件箱还会继续被 `add_request()` 并入，语义就变了。
+- **只读不写**：快照只拷贝标量。块分配、`prefill_chunk()`、抢占仍直接作用于活对象。凡是写之后还要再判断的地方一律重读活值并标注「活值」——`prompt_before/after` 必须读活 `num_computed_tokens`，因为 `prefill_chunk()` 刚推进过它。
+- **`chunk_extra_blocks()` 去活化**：签名从 `(const Request&, int)` 改成 `(const RequestView&, int, int block_size)`。这样"一个请求还要几个块"变成纯函数——决策逻辑不再需要活 `Request`，这是 3b 能成立的最小证据。
+- **一致性断言**：阶段二用 `assert(req == running_queue_[i])` 钉住"快照与活队列同序"。抢占只从队尾弹出，因此 `i` 之前的元素下标恒等，这个断言在抢占发生后依然成立。
+
+### 校验手段
+
+纯重构最大的风险是"拷贝字段串位"（比如把 `num_prompt_tokens` 拷成 `num_computed_tokens`）——这种 bug 不会让测试报错，只会让后续流水线化时结论错得莫名其妙。所以新增了一个针对性测试：跑若干步后逐字段比对快照与活状态，覆盖 prefill 中途、decode 就绪、被抢占三种形态，并校验 `num_pending()` 的派生定义与 `Request::num_pending_tokens()` 一致。
+
+**验证有效性**：故意把 `num_prompt_tokens` 改成拷 `num_computed_tokens`，测试立刻报 `got 16, want 40`；恢复后全绿。
+
+### 行为不变的证据
+
+- `--sweep`：`sysprompt` 24 块 `477/293/293` 步、`evict 182/173`、`tok/st 2.39/3.90` —— 与重构前逐位相同；
+- `--chunked-sweep`：TTFT `68.71 / 699.52 / 109.01 / 67.36`、ITL p99 `139.50 / 13.00 / 21.00 / 37.00` —— 逐位相同；
+- `--phase0-sweep`：27 行 `off` 恒等式与 46 行无抢占恒等式全部在 ±0.05 内；
+- 全量 7 个测试通过。
+
+### 3b 的入口条件已经清楚了
+
+ARCHITECTURE 的读写集合表暴露了真正的冲突：**②③ 的"读"能被快照覆盖，但它们的"写"与 ④ 的"写"落在同一批对象上**（`num_computed_tokens`、`block_table`、`hash_to_block_`、`running_queue_`）。
+
+也就是说，只做"决策用快照"并不能让 `schedule()` 与 `execute()` 并发——因为 `schedule()` 自己就在改状态。3b 必须先把 `schedule()` 拆成 **纯决策**（只读快照 → 产出计划）与 **提交**（按计划改状态）两段，才能让"决策"这一段跑到锁外去。这正是 Day 12/13 里两次失败（overcommit、adaptive admission 都靠"边决策边改状态"）暴露出的同一个结构问题。
+
+**遗留**：3b 落地时需要注意，`match_prefix()` 读 `hash_to_block_`，而 `execute()` 会通过 `register_block()` 改它——因此纯决策段拿到的命中率可能过期。vLLM 的做法是接受这一点（命中率多算/少算一个块不会破坏正确性，只会影响收益），我们如果要严格，就得给快照带一个 `hash_epoch` 版本号。

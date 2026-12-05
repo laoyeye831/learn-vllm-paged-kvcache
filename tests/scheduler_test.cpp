@@ -55,7 +55,9 @@ void test_sched_preempt_last_arrival()
     // C 被抢占：资源释放，但 token 保留，可以重算
     EXPECT_EQ((int)c->block_table.size(), 0);
     EXPECT_EQ(c->sequence_length, 0);
-    EXPECT_EQ((int)c->all_tokens.size(), 16);
+    // 第 1 步 prefill 了 16 token 并在同一步采样出第 1 个 token（vLLM v1 语义：
+    // prefill 完成当步即可产出首 token），所以 all_tokens = 16 + 1
+    EXPECT_EQ((int)c->all_tokens.size(), 17);
     EXPECT_TRUE(c->s == ReqState::WAITING);
 
     // A、B 各自拿到了新的尾块
@@ -344,22 +346,23 @@ void test_sched_decoupled_schedule_execute()
     auto r = make_request(32, 1000, 4);
     sched.add_request(r);
 
-    // 第 1 步：schedule() 准入并 prefill 32 token，无 decode
+    // 第 1 步：schedule() 准入并 prefill 32 token；execute() 预填充完成后当步即采样
     SchedulerOutput out1 = sched.schedule();
-    EXPECT_EQ((int)out1.prefill_reqs.size(), 1);
+    EXPECT_EQ((int)out1.work.size(), 1);
     EXPECT_EQ(out1.num_prefill_tokens, 32);
     EXPECT_EQ(out1.num_decode_tokens, 0);
     sched.execute(out1);
     EXPECT_EQ(sched.last_step_prefill_tokens(), 32);
     EXPECT_EQ(sched.last_step_decode_tokens(), 0);
-    EXPECT_EQ(r->num_generated_tokens, 0);
+    // vLLM v1：prefill 完成的那一步就产出首 token（没有额外的"热身步"）
+    EXPECT_EQ(r->num_generated_tokens, 1);
 
-    // 第 2 步：schedule() 调度 1 个 decode token
+    // 第 2 步：schedule() 计算上一步采样 token 的 KV，即 1 token 的 chunk（decode）
     SchedulerOutput out2 = sched.schedule();
     EXPECT_EQ(out2.num_prefill_tokens, 0);
     EXPECT_EQ(out2.num_decode_tokens, 1);
     sched.execute(out2);
-    EXPECT_EQ(r->num_generated_tokens, 1);
+    EXPECT_EQ(r->num_generated_tokens, 2);
 
     // 跑完剩余步骤
     while(sched.has_work())
@@ -529,6 +532,144 @@ void test_sched_max_num_seqs_and_waiting_reserve()
     EXPECT_EQ(alloc.num_free_blocks(), 64);
 }
 
+// 超额准入必须要求 max_num_seqs > 0：没有并发上限时新老请求会互相抢占形成活锁
+void test_sched_overcommit_requires_max_num_seqs()
+{
+    BlockAllocator alloc(2, 16);
+    BlockManager mgr(&alloc);
+    SchedulerConfig cfg;
+    cfg.enable_overcommit = true; // max_num_seqs 保持 0 → 不应生效
+    cfg.watermark_ratio = 0.0;
+    Scheduler sched(mgr, cfg);
+    sched.set_sampler(fake_sample);
+
+    auto r1 = make_request(8, 1000, 4);
+    auto r2 = make_request(8, 2000, 4);
+    sched.add_request(r1);
+    sched.add_request(r2);
+    sched.step();
+    EXPECT_EQ((int)sched.running().size(), 2);
+    EXPECT_EQ(alloc.num_free_blocks(), 0);
+
+    // 池子已满：没有 max_num_seqs 时超额准入不生效，r3 必须留在 waiting
+    auto r3 = make_request(8, 3000, 4);
+    sched.add_request(r3);
+    sched.step();
+    EXPECT_EQ((int)sched.waiting().size(), 1);
+    EXPECT_TRUE(sched.waiting().front() == r3);
+    EXPECT_EQ(sched.num_preemptions(), 0);
+    EXPECT_TRUE(r3->s == ReqState::WAITING);
+}
+
+// 超额准入的关键回归：被抢占的请求可能已经在本步的 decode batch 里，
+// 抢完必须把它从 batch 摘掉。否则 execute 会对已 release 的请求再 append_token，
+// 导致 num_generated_tokens 与 all_tokens 长度对不上（token 流缺一个）。
+void test_sched_overcommit_no_batch_corruption()
+{
+    // 5 块池子，r1/r2 各 1 块（prompt 8 token，尾块还能写 8 个）。
+    // 把 3 个空闲块抽干后，r3 只能靠抢占 r2 才能进来，而 r2 在本步已被调度进 decode batch。
+    BlockAllocator alloc(5, 16);
+    BlockManager mgr(&alloc);
+    SchedulerConfig cfg;
+    cfg.max_num_seqs = 3;
+    cfg.enable_overcommit = true;
+    cfg.watermark_ratio = 0.0;
+    Scheduler sched(mgr, cfg);
+    sched.set_sampler(fake_sample);
+    // 注意：本用例会用 mgr.allocate_block() 模拟"外部占用"，那些块没有归属请求，
+    // 因此不能挂 check_invariants（它的期望引用计数只统计活跃请求，会误报泄漏）。
+
+    auto r1 = make_request(8, 1000, 6);
+    auto r2 = make_request(8, 2000, 6);
+    sched.add_request(r1);
+    sched.add_request(r2);
+    sched.step();
+    EXPECT_EQ((int)sched.running().size(), 2);
+    EXPECT_EQ(alloc.num_free_blocks(), 3);
+
+    // 外部占用把空闲块抽干
+    for(int i = 0; i < 3; ++i)
+        EXPECT_TRUE(mgr.allocate_block() >= 0);
+    EXPECT_EQ(alloc.num_free_blocks(), 0);
+
+    auto r3 = make_request(8, 3000, 6);
+    sched.add_request(r3);
+    sched.step();
+
+    EXPECT_EQ(sched.num_preemptions(), 1);
+    EXPECT_TRUE(r2->s == ReqState::WAITING); // 队尾 r2 被牺牲
+    EXPECT_TRUE(r3->s == ReqState::RUNNING); // r3 靠它腾出的块进来
+
+    // 关键断言：r2 已被 release，本步不能再给它记 token
+    // （第 1 步它已采样出 1 个 token，抢占发生在第 2 步，所以此处应是 1 而不是 2）
+    EXPECT_EQ(r2->num_generated_tokens, 1);
+    EXPECT_EQ(r2->sequence_length, 0);
+
+    // 跑完：所有请求的 token 流必须完整（被抢占后重算不能丢 token、不能重复计数）
+    int steps = run_until_done(sched, 100000);
+    EXPECT_TRUE(steps > 0);
+    for(auto& r : {r1, r2, r3})
+    {
+        EXPECT_TRUE(r->s == ReqState::FINISHED);
+        EXPECT_EQ(r->num_generated_tokens, 6);
+        EXPECT_EQ((int)r->all_tokens.size(), 8 + 6);
+    }
+}
+
+// 快照必须精确等于活状态：这是"拷贝字段没串"的唯一防线。
+// 覆盖三种形态：prefill 中途、decode 就绪、被抢占后重新入队。
+void test_sched_snapshot_mirrors_live_state()
+{
+    BlockAllocator alloc(32, 16);
+    BlockManager mgr(&alloc);
+    SchedulerConfig cfg;
+    cfg.max_num_batched_tokens = 16; // 强制分块，制造"prefill 中途"
+    cfg.enable_chunked_prefill = true;
+    cfg.watermark_ratio = 0.0;
+    Scheduler sched(mgr, cfg);
+    sched.set_sampler(fake_sample);
+
+    auto a = make_request(40, 1000, 6); // 会拆成多块
+    auto b = make_request(8, 2000, 6);
+    sched.add_request(a);
+    sched.add_request(b);
+
+    for(int step = 0; step < 6 && sched.has_work(); ++step)
+    {
+        sched.step();
+
+        ScheduleSnapshot snap = sched.snapshot();
+        const auto live = sched.running();
+
+        EXPECT_EQ(snap.block_size, alloc.block_size());
+        EXPECT_EQ(snap.num_blocks, alloc.num_blocks());
+        EXPECT_EQ(snap.num_free_blocks, alloc.num_free_blocks());
+        EXPECT_EQ(snap.watermark, sched.watermark_blocks());
+        EXPECT_EQ(snap.running_size, live.size());
+        EXPECT_EQ(snap.waiting_size, sched.waiting().size());
+        EXPECT_EQ(snap.max_num_seqs, cfg.max_num_seqs);
+
+        // 顺序与逐字段一致性
+        CHECK(snap.running.size() == live.size());
+        for(size_t i = 0; i < live.size(); ++i)
+        {
+            const RequestView& v = snap.running[i];
+            CHECK(v.req == live[i]);
+            EXPECT_EQ(v.all_tokens, (int)live[i]->all_tokens.size());
+            EXPECT_EQ(v.num_computed_tokens, live[i]->num_computed_tokens);
+            EXPECT_EQ(v.num_prompt_tokens, live[i]->num_prompt_tokens);
+            EXPECT_EQ(v.blocks_held, (int)live[i]->block_table.size());
+            EXPECT_EQ(v.admit_step, live[i]->admit_step);
+            const int tail = live[i]->block_table.empty()
+                                 ? 0
+                                 : alloc.get_block(live[i]->block_table.back()).ref_count;
+            EXPECT_EQ(v.tail_block_ref, tail);
+            // num_pending 的派生定义必须与 Request 上的一致
+            EXPECT_EQ(v.num_pending(), live[i]->num_pending_tokens());
+        }
+    }
+}
+
 int main()
 {
     std::cout << "========== 阶段四：Scheduler（Recompute 抢占与接纳） ==========\n";
@@ -552,6 +693,11 @@ int main()
     RUN_TEST(test_sched_chunked_prefill_mixed_with_decode);
     RUN_TEST(test_sched_preempt_mid_chunked_prefill);
     RUN_TEST(test_sched_max_num_seqs_and_waiting_reserve);
+    RUN_TEST(test_sched_overcommit_requires_max_num_seqs);
+    RUN_TEST(test_sched_overcommit_no_batch_corruption);
+
+    std::cout << "\n========== v0.4.5：决策输入快照（3a） ==========\n";
+    RUN_TEST(test_sched_snapshot_mirrors_live_state);
 
     if(g_fail_count == 0)
     {

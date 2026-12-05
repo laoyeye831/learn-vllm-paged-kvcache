@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <algorithm>
 #include <condition_variable>
 #include <atomic>
 #include <functional>
@@ -35,6 +36,16 @@ struct SchedulerConfig
     int max_num_seqs{0};                      // 同时运行请求数上限（<= 0 表示不限制）
     bool enable_chunked_prefill{true};        // 是否启用分块预填充（仅在 max_num_batched_tokens > 0 时生效）
     int waiting_token_reserve{0};             // 可选：为 waiting 队列预留的最小 token 预算，防止饥饿
+    // 自适应准入：装不下时先把本步 chunk 缩小到"装得下"，而不是把整条请求退回 waiting。
+    // 能把准入的块需求突刺从 O(前缀 + 完整 chunk) 削到 O(前缀 + 最小可装 chunk)；
+    // 代价是请求会更早占用前缀块。默认关闭，见 docs/DEVLOG.md Day 13 的对照数据。
+    bool enable_adaptive_admission{false};
+    // 超额准入：当前空闲块不足时，先抢占 running 队尾腾出块再准入，而不是把新请求挡在 waiting。
+    // 仅在 max_num_seqs > 0 时生效——没有并发上限时，新老请求会互相抢占形成活锁
+    // （每步都在搬块，但没有请求能推进一步）。
+    // 默认关闭：实测在本模型里它只增加重算（pfill% 87% → 120%）、不减少步数，
+    // 详见 docs/DEVLOG.md Day 12。需要做对照实验时再显式打开。
+    bool enable_overcommit{false};
 };
 
 // 状态枚举（已移除 SWAPPED，遵循 vLLM v1 仅保留 Recompute 路径）
@@ -150,7 +161,8 @@ struct Request
     int sequence_length{0};         // 请求已落盘 KV 的序列长度（与 num_computed_tokens 同步）
     int num_computed_tokens{0};     // 已完成 prefill/decode KV 计算的 token 数（支持分块预填充续算）
     std::vector<int> slot_mapping;  // 逻辑槽位到物理块的映射表
-    std::vector<int> all_tokens;    // 存储tokens（完整 prompt + 已生成的 token）
+    std::vector<int> all_tokens;    // 存储tokens（完整 prompt + 已生成但可能尚未计算 KV 的 token）
+    int num_prompt_tokens{0};       // 原始 prompt 长度（首次 prefill 时固定，抢占重算不覆盖）
     int num_cached_blocks{0};       // block_table 开头已命中/已注册进前缀缓存的块数
     ReqState s = ReqState::WAITING; // 请求状态
     int arrival_id{0};              // 请求到达顺序编号
@@ -160,9 +172,14 @@ struct Request
     int first_token_step{-1};       // 产出第一个 token 的步号
     int finish_step{-1};            // 完成步号
 
-    bool is_prefill_done() const
+    // 本步还需计算 KV 的 token 数。
+    // 关键设计：采样出的 token 会先登记进 all_tokens（尚未算 KV），因此
+    //   prefill 未完成时 -> 剩余未算的 token 数（> 1）
+    //   prefill 已完成时 -> 恰为 1（上一步采样、等待算 KV 的那个 token）
+    // 于是"decode"不再是特殊分支，就是 1 token 的 chunk（vLLM v1 的做法）。
+    int num_pending_tokens() const
     {
-        return num_computed_tokens >= static_cast<int>(all_tokens.size());
+        return std::max(0, static_cast<int>(all_tokens.size()) - num_computed_tokens);
     }
 };
 
@@ -232,25 +249,67 @@ public:
 // 单步调度决策输出：解耦 Scheduler::schedule()（决策）与 Scheduler::execute()（执行）
 struct SchedulerOutput
 {
-    struct ScheduledPrefill
+    // 本步的一项计算工作。prefill chunk 与 decode（1 token chunk）共用这个结构，
+    // 不再区分两种任务类型——这正是 vLLM v1 的 num_scheduled_tokens 模型。
+    struct ScheduledWork
     {
         std::shared_ptr<Request> req;
-        int num_cached_tokens{0};   // 本步前缀缓存复用的 token 数
-        int num_computed_tokens{0}; // 本步实际计算的 prefill token 数（含分块）
+        int num_cached_tokens{0}; // 本步前缀缓存复用的 token 数
+        int num_tokens{0};        // 本步实际计算的 token 数（prefill chunk 或 decode 的 1）
+        int num_prompt_tokens{0}; // 其中落在原始 prompt 范围内的部分（其余为生成 token 的计算/重算）
         bool is_new_admission{false};
     };
 
-    std::vector<ScheduledPrefill> prefill_reqs;        // 本步执行 prefill / chunked prefill 的请求
-    std::vector<std::shared_ptr<Request>> decode_reqs; // 本步执行 decode 采样的请求
+    std::vector<ScheduledWork> work;                   // 本步要计算 KV 的请求
+    std::vector<std::shared_ptr<Request>> sample_reqs; // 本步计算完成后可以采样的请求
     std::vector<std::promise<void>> aborted_promises;  // 阶段一准入拒绝的 promise（由 execute 锁外兑现）
 
-    int num_prefill_tokens{0}; // 本步实际计算的 prefill token 总数
-    int num_decode_tokens{0};  // 本步 decode token 总数（= decode_reqs.size()）
+    int num_prefill_tokens{0}; // 本步计算的 prompt 范围内 token 数（含重算；bench 的 pfill% 分子）
+    int num_decode_tokens{0};  // 本步计算的生成 token 数（正常情况下 = sample_reqs.size()）
     int num_preemptions{0};    // 本步发生的抢占次数
     bool preempted{false};
 
     int total_scheduled_tokens() const { return num_prefill_tokens + num_decode_tokens; }
-    bool empty() const { return prefill_reqs.empty() && decode_reqs.empty() && aborted_promises.empty(); }
+    bool empty() const { return work.empty() && sample_reqs.empty() && aborted_promises.empty(); }
+};
+
+// ===== 单步调度决策的只读输入（3a：把隐式读取收敛成显式视图）=====
+// 动机：schedule_locked() 原本从活对象上散读状态（num_computed_tokens、block_table.size()、
+// 尾块 ref_count、队列长度……）。这些读取没有清单，导致"决策到底依赖什么"只能靠通读代码，
+// 而流水线化（把 decision 移出 state_mutex_）恰恰要求这份清单是完备的。
+//
+// 本结构只做**拷贝**，不做任何变更：块分配、prefill_chunk、抢占仍然直接作用于活的
+// Request / BlockAllocator。拷贝的时点在阶段一结束、阶段二开始之前，因此它精确等于
+// "阶段二/三做决策时应该看到的状态"。
+struct RequestView
+{
+    std::shared_ptr<Request> req;
+    int all_tokens{0}; // all_tokens.size()
+    int num_computed_tokens{0};
+    int num_prompt_tokens{0};
+    int blocks_held{0};    // block_table.size()
+    int tail_block_ref{0}; // 尾块引用计数（> 1 表示需要 CoW）
+    int admit_step{-1};
+
+    // 本步待算 token 数：decode 恰为 1（上一步采样、尚未算 KV 的 token）
+    int num_pending() const { return std::max(0, all_tokens - num_computed_tokens); }
+};
+
+struct ScheduleSnapshot
+{
+    int block_size{0};
+    int num_blocks{0};
+    int num_free_blocks{0}; // 阶段二开始时的空闲块数（会被抢占改变，变更后须重读活值）
+    int watermark{0};
+    int cur_step{0};
+    bool chunked{false};
+    int token_budget{0}; // 0 表示不限制
+    int max_num_seqs{0};
+    int waiting_reserve{0};
+    size_t running_size{0}; // 阶段二开始时的 running 数量
+    size_t waiting_size{0};
+    std::vector<RequestView> running;             // 与 running_queue_ 同序
+    std::deque<std::shared_ptr<Request>> waiting; // 阶段二开始时的等待队列快照
 };
 
 // 抽象出单设备调度策略，负责请求的调度、抢占与两阶段执行（schedule + execute）
@@ -301,8 +360,20 @@ private:
     std::atomic<bool> workers_stop_{false};
     std::atomic<bool> started_{false}; // start() 是否已调用（采样器不允许之后再改）
 
-    // 抢占一个请求（调用方需已持有 state_mutex_）
-    void preempt();
+    // 抢占一个请求（调用方需已持有 state_mutex_）：从 running 队尾向前挑一个牺牲者。
+    // skip_admit_step >= 0 时跳过本步刚准入的请求（它们不该在同一步里被自己挤掉）。
+    // 返回被抢占的请求；running 为空时返回 nullptr。
+    //
+    // 注意：牺牲者可能已经在本步的 output.work / sample_reqs 里（阶段二已调度），
+    // 调用方必须用 scrub_scheduled() 把它摘掉，否则 execute 会对已释放的请求再采样。
+    Request* preempt(int skip_admit_step = -1);
+
+    // 为"再算 num_new 个 token"所需的增量物理块数（含尾块共享时的 CoW 需求）。
+    // 只依赖快照视图，不读活的 Request —— 这是把决策与状态解耦的一步。
+    static int chunk_extra_blocks(const RequestView& view, int num_new, int block_size);
+
+    // 在 state_mutex_ 内调用：只拷贝标量，不做哈希、不分配块
+    ScheduleSnapshot take_snapshot_locked() const;
 
     // 两阶段内部实现（调用方需已持有 step_mutex_）
     SchedulerOutput schedule_locked();
@@ -310,6 +381,9 @@ private:
 
     // 立刻中止所有未完成的请求：释放块、标记 ABORTED、唤醒等待者
     void abort_all_pending();
+
+    // 把被抢占的请求从本步的待执行清单里摘掉（它已经 release，不能再采样/再计算）
+    static void scrub_scheduled(SchedulerOutput& output, const Request* victim);
 
 public:
     void set_sampler(std::function<int(const Request&)> sampler);
@@ -386,6 +460,14 @@ public:
         std::lock_guard<std::mutex> lock(state_mutex_);
         return waiting_queue_;
     }
+
+    // 单步决策输入快照（只读）。用于观察/断言"决策依赖了哪些状态"，
+    // 也是流水线化（把 decision 移出 state_mutex_）所需的唯一依赖来源。
+    ScheduleSnapshot snapshot() const
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        return take_snapshot_locked();
+    }
 };
 
 bool prefill(const std::vector<int>& prompt_tokens, Request& request, BlockManager& manager,
@@ -399,6 +481,9 @@ bool prefill_chunk(Request& request, int num_new_tokens, BlockManager& manager,
                    int* out_cached_tokens = nullptr, int* out_computed_tokens = nullptr);
 
 int append_slot(BlockManager& manager, Request& request);
+
+// 采样提交原语（调度器用）：只登记 token 到 all_tokens，KV 计算留到下一步
+void commit_sampled_token(Request& request, int token);
 
 void append_token(BlockManager& manager, Request& request, int token);
 

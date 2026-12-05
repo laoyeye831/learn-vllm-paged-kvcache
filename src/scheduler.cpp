@@ -1,4 +1,4 @@
-#include "kvcache.h"
+﻿#include "kvcache.h"
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -139,27 +139,113 @@ int Scheduler::blocks_needed_for_prefill(std::shared_ptr<Request> req)
     return block_needed;
 }
 
-void Scheduler::preempt()
+Request* Scheduler::preempt(int skip_admit_step)
 {
+    // 从队尾向前挑牺牲者
+    int idx = -1;
+    for(int i = static_cast<int>(running_queue_.size()) - 1; i >= 0; --i)
+    {
+        const auto& r = running_queue_[static_cast<size_t>(i)];
+        if(skip_admit_step >= 0 && r->admit_step == skip_admit_step) continue; // 本步刚准入，别动它
+        idx = i;
+        break;
+    }
+    if(idx < 0) return nullptr;
+
     // 分块预填充下，running_queue_ 中的请求可能处于“prefill 到一半”状态
     // （num_computed_tokens < all_tokens.size()），因此前置条件为 num_computed_tokens <= all_tokens.size()。
     // 抢占只释放物理块并清零 num_computed_tokens；已登记进前缀缓存的满块仍留在 CACHED 空闲链表中，
     // 下次恢复时 match_prefix() 会自动复用存活块并从断点续算剩余 chunk。
-    auto victim = running_queue_.back();
+    auto victim = running_queue_[static_cast<size_t>(idx)];
     assert(victim->num_computed_tokens <= static_cast<int>(victim->all_tokens.size()) &&
            "preempt: victim cannot be recomputed, invalid precondition");
 
     // 必须在 release() 之前取走进度：release() 会把 num_computed_tokens 清零
     const uint64_t discarded_tokens = static_cast<uint64_t>(victim->num_computed_tokens);
 
-    // 释放victim的资源
+    // 释放victim的资源（append_slot 在本步刚给它分配的新块也会被 dec_ref 掉，无需单独回滚）
     manager_.release(*victim);
     victim->s = ReqState::WAITING;
-    auto temp = running_queue_.back();
-    running_queue_.pop_back();
-    waiting_queue_.push_front(temp); // 放入队首，以便下次调度时优先执行
+    running_queue_.erase(running_queue_.begin() + idx);
+    waiting_queue_.push_front(victim); // 放入队首，以便下次调度时优先执行
     ++num_preemptions_;
     num_preempted_tokens_ += discarded_tokens;
+    return victim.get();
+}
+
+void Scheduler::scrub_scheduled(SchedulerOutput& output, const Request* victim)
+{
+    if(victim == nullptr) return;
+
+    auto& w = output.work;
+    auto wit = std::find_if(w.begin(), w.end(),
+                            [victim](const SchedulerOutput::ScheduledWork& x)
+                            { return x.req.get() == victim; });
+    if(wit != w.end())
+    {
+        output.num_prefill_tokens -= wit->num_prompt_tokens;
+        output.num_decode_tokens -= (wit->num_tokens - wit->num_prompt_tokens);
+        w.erase(wit);
+    }
+
+    auto& s = output.sample_reqs;
+    auto sit = std::find_if(s.begin(), s.end(),
+                            [victim](const std::shared_ptr<Request>& p)
+                            { return p.get() == victim; });
+    if(sit != s.end()) s.erase(sit);
+}
+
+// "再算 num_new 个 token"所需的增量物理块数。
+// 与阶段三的准入公式不同：running 请求已持有 block_table，所以这里只算增量。
+// 只依赖快照视图（不含活 Request），使决策逻辑可以脱离活状态求值。
+int Scheduler::chunk_extra_blocks(const RequestView& view, int num_new, int block_size)
+{
+    const int old_len = view.num_computed_tokens;
+    const int target_blocks = (old_len + num_new + block_size - 1) / block_size;
+    int extra = std::max(0, target_blocks - view.blocks_held);
+    // 尾块未满且被共享（前缀缓存命中/CoW 场景）：需要额外一块做写时复制
+    if(old_len % block_size != 0 && view.blocks_held > 0 && view.tail_block_ref > 1)
+    {
+        ++extra;
+    }
+    return extra;
+}
+
+ScheduleSnapshot Scheduler::take_snapshot_locked() const
+{
+    const BlockAllocator* allocator = manager_.get_allocator();
+    const int blk_size = manager_.block_size();
+
+    ScheduleSnapshot snap;
+    snap.block_size = blk_size;
+    snap.num_blocks = allocator->num_blocks();
+    snap.num_free_blocks = allocator->num_free_blocks();
+    snap.watermark = watermark_blocks();
+    snap.cur_step = static_cast<int>(num_steps_.load());
+    snap.chunked = (config_.max_num_batched_tokens > 0 && config_.enable_chunked_prefill);
+    snap.token_budget = config_.max_num_batched_tokens;
+    snap.max_num_seqs = config_.max_num_seqs;
+    snap.waiting_reserve = config_.waiting_token_reserve;
+    snap.running_size = running_queue_.size();
+    snap.waiting_size = waiting_queue_.size();
+    snap.waiting = waiting_queue_;
+
+    snap.running.reserve(running_queue_.size());
+    for(const auto& r : running_queue_)
+    {
+        RequestView v;
+        v.req = r;
+        v.all_tokens = static_cast<int>(r->all_tokens.size());
+        v.num_computed_tokens = r->num_computed_tokens;
+        v.num_prompt_tokens = r->num_prompt_tokens;
+        v.blocks_held = static_cast<int>(r->block_table.size());
+        v.tail_block_ref = r->block_table.empty()
+                               ? 0
+                               : allocator->get_block(r->block_table.back()).ref_count;
+        v.admit_step = r->admit_step;
+        snap.running.push_back(std::move(v));
+    }
+    return snap;
 }
 
 void Scheduler::worker_loop(int id)
@@ -276,7 +362,6 @@ SchedulerOutput Scheduler::schedule_locked()
 
     const bool has_token_budget = (config_.max_num_batched_tokens > 0);
     const bool chunked = (has_token_budget && config_.enable_chunked_prefill);
-
     // 阶段一：先清空收件箱进入 waiting_queue_
     // 本步内准入拒绝的 promise 放入 output.aborted_promises，统一由 execute_locked 在 step_hook_ 之后锁外唤醒
     {
@@ -303,14 +388,25 @@ SchedulerOutput Scheduler::schedule_locked()
 
     int remaining_budget = chunked ? config_.max_num_batched_tokens : INT_MAX;
 
+    // 取本步决策输入快照（3a）。
+    // 时点很关键：阶段一已把 inbox_ 清空、等待队列就绪，阶段二尚未改动任何 running 请求，
+    // 因此这份拷贝精确等于"决策应该看到的状态"。
+    // 注意：之后的所有写（prefill_chunk / allocate_block / preempt）仍作用于活对象，
+    // 凡是写后需要再判断的地方一律重读活值，并标注「活值」。
+    ScheduleSnapshot snap;
+    {
+        std::unique_lock<std::mutex> lock(state_mutex_);
+        snap = take_snapshot_locked();
+    }
+
     // 阶段二：running 优先（处理正在 decode 或续算 chunked prefill 的请求，必要时抢占队尾）
     {
         std::unique_lock<std::mutex> lock(state_mutex_);
 
         // 若配置了 waiting_token_reserve 且 waiting 队列有资格准入，为新请求保留一小份预算防饥饿
         int reserve = 0;
-        if(chunked && config_.waiting_token_reserve > 0 && !waiting_queue_.empty() &&
-           (config_.max_num_seqs <= 0 || static_cast<int>(running_queue_.size()) < config_.max_num_seqs))
+        if(chunked && config_.waiting_token_reserve > 0 && snap.waiting_size > 0 &&
+           (config_.max_num_seqs <= 0 || snap.running_size < static_cast<size_t>(config_.max_num_seqs)))
         {
             reserve = std::min(config_.waiting_token_reserve, std::max(0, config_.max_num_batched_tokens - 1));
         }
@@ -320,114 +416,183 @@ SchedulerOutput Scheduler::schedule_locked()
         {
             if(chunked && running_budget <= 0) break;
 
-            auto req = running_queue_[i];
-            if(!req->is_prefill_done())
-            {
-                // 分块预填充续算分支
-                int rem_prefill = static_cast<int>(req->all_tokens.size()) - req->num_computed_tokens;
-                int chunk_new = chunked ? std::min(rem_prefill, running_budget) : rem_prefill;
-                if(chunk_new <= 0) continue;
+            // 决策读取走快照，不读活的 Request；抢占只从队尾移出元素，
+            // 因此 i 之前的元素下标与快照保持一一对应。
+            const RequestView& view = snap.running[i];
+            auto req = view.req;
+            assert(req == running_queue_[i] && "snapshot must mirror running_queue_ at phase-2 entry");
 
-                int old_len = req->num_computed_tokens;
-                int target_blocks = (old_len + chunk_new + blk_size - 1) / blk_size;
-                int extra_blocks = std::max(0, target_blocks - static_cast<int>(req->block_table.size()));
-                if(old_len % blk_size != 0 && !req->block_table.empty() &&
-                   allocator->get_block(req->block_table.back()).ref_count > 1)
-                {
-                    ++extra_blocks; // 防御性 CoW 所需块
-                }
+            // ===== 统一调度单元（vLLM v1 的 num_scheduled_tokens）=====
+            // 每个 running 请求本步要算的 token 数 = 待算 token 与预算取小。
+            // decode 请求的待算数恰为 1（上一步采样、尚未算 KV 的那个 token），
+            // 因此这里不再有 prefill / decode 两个分支。
+            const int pending = view.num_pending();
+            if(pending <= 0) continue;
+            const int num_new = chunked ? std::min(pending, running_budget) : pending;
+            if(num_new <= 0) continue;
 
-                while(allocator->num_free_blocks() < extra_blocks)
-                {
-                    preempt();
-                    output.preempted = true;
-                    ++output.num_preemptions;
-                    if(i >= running_queue_.size()) break;
-                }
-                if(i < running_queue_.size())
-                {
-                    int computed = 0;
-                    bool ok = prefill_chunk(*req, chunk_new, manager_, nullptr, nullptr, &computed);
-                    assert(ok);
-                    output.prefill_reqs.push_back(SchedulerOutput::ScheduledPrefill{req, 0, computed, false});
-                    output.num_prefill_tokens += computed;
-                    if(chunked)
-                    {
-                        running_budget -= computed;
-                        remaining_budget -= computed;
-                    }
-                }
-            }
-            else
+            const int extra_blocks = chunk_extra_blocks(view, num_new, blk_size);
+            while(allocator->num_free_blocks() < extra_blocks)
             {
-                // Decode 分支：每请求消耗 1 token 预算
-                while(!can_append(req))
-                {
-                    preempt();
-                    output.preempted = true;
-                    ++output.num_preemptions;
-                    if(i >= running_queue_.size()) break; // 抢占自己不行
-                }
-                if(i < running_queue_.size())
-                {
-                    append_slot(manager_, *req);
-                    output.decode_reqs.push_back(req);
-                    output.num_decode_tokens += 1;
-                    if(chunked)
-                    {
-                        running_budget -= 1;
-                        remaining_budget -= 1;
-                    }
-                }
+                if(preempt() == nullptr) break;
+                output.preempted = true;
+                ++output.num_preemptions;
+                if(i >= running_queue_.size()) break;
             }
+            if(i >= running_queue_.size()) break;
+            if(allocator->num_free_blocks() < extra_blocks) continue; // 抢不出块，本步跳过它
+
+            // 按位置把本次计算拆成 prompt 部分 / 生成 token 部分（含抢占重算）。
+            // 下面两处必须读活值：prefill_chunk() 会推进 num_computed_tokens。
+            const int prompt_before = std::min(req->num_computed_tokens, req->num_prompt_tokens);
+            int computed = 0;
+            bool ok = prefill_chunk(*req, num_new, manager_, nullptr, nullptr, &computed);
+            assert(ok);
+            const int prompt_after = std::min(req->num_computed_tokens, req->num_prompt_tokens);
+            const int prompt_part = std::max(0, prompt_after - prompt_before);
+
+            output.work.push_back(SchedulerOutput::ScheduledWork{req, 0, computed, prompt_part, false});
+            output.num_prefill_tokens += prompt_part;
+            output.num_decode_tokens += computed - prompt_part;
+            if(chunked)
+            {
+                running_budget -= computed;
+                remaining_budget -= computed;
+            }
+
+            // 已把已知 token 全部算完 → 本步可以采样
+            if(req->num_pending_tokens() == 0) output.sample_reqs.push_back(req);
         }
     }
 
     // 阶段三：准入新请求（仅在阶段二未发生抢占时执行，同时受 max_num_seqs 与 token budget 约束）
+    // 超额准入（overcommit）：空闲块不足时先抢占 running 队尾腾块再准入，而不是把新请求挡回去。
+    // 必须要求 max_num_seqs > 0：没有并发上限时新老请求会互相抢占形成活锁。
+    const bool overcommit = config_.enable_overcommit && config_.max_num_seqs > 0;
     if(!output.preempted)
     {
         std::unique_lock<std::mutex> lock(state_mutex_);
+
         while(!waiting_queue_.empty())
         {
             if(config_.max_num_seqs > 0 && static_cast<int>(running_queue_.size()) >= config_.max_num_seqs)
                 break;
 
+            // 先摘出队列：抢占会把牺牲者 push_front，留在队列里会让后面的出队摘错元素
             auto temp = waiting_queue_.front();
+            waiting_queue_.pop_front();
+
+            const int total_prompt = static_cast<int>(temp->all_tokens.size());
             // 只算一次 match_prefix，复用到 prefill_chunk() 避免重复哈希
             auto match = manager_.match_prefix(temp->all_tokens);
-            const int total_prompt = static_cast<int>(temp->all_tokens.size());
-            const int cached_tokens = match.num_matched_tokens;
-            const int uncached_tokens = std::max(0, total_prompt - cached_tokens);
 
-            int chunk_new = uncached_tokens;
-            if(chunked)
+            // 由前缀匹配结果推导本步 chunk 大小与所需块数。
+            // 返回 -1 表示 token 预算已耗尽。
+            int chunk_new = 0;
+            // 给定 chunk 大小，算这次准入需要多少空闲块（前缀命中且仍被引用的块不占新空间）
+            auto need_for = [&](const BlockManager::PrefixMatch& m, int chunk) -> int
             {
-                if(uncached_tokens > 0 && remaining_budget <= 0) break;
-                chunk_new = std::min(uncached_tokens, remaining_budget);
+                const int new_len = m.num_matched_tokens + chunk;
+                const int target_blocks = (new_len + blk_size - 1) / blk_size;
+                int active_hit = 0;
+                for(int id : m.cached_blocks)
+                {
+                    if(allocator->get_block(id).ref_count > 0) ++active_hit;
+                }
+                return target_blocks - active_hit;
+            };
+            auto compute_need = [&](const BlockManager::PrefixMatch& m) -> int
+            {
+                const int uncached = std::max(0, total_prompt - m.num_matched_tokens);
+                if(chunked && uncached > 0 && remaining_budget <= 0) return -1;
+                chunk_new = chunked ? std::min(uncached, remaining_budget) : uncached;
+                return need_for(m, chunk_new);
+            };
+
+            // 把本步 chunk 收缩到"可用块装得下的最大值"，而不是把整条请求退回队列。
+            // 新准入请求的 block_table 为空、命中块要重新 inc_ref，因此不存在真正的"增量需求"：
+            // 前缀部分必须一次性落地，可压缩的只有本步新算的 chunk。
+            // 于是需求从 O(前缀 + 完整 chunk) 降到 O(前缀 + 最小可装 chunk)，削掉准入的块需求突刺。
+            auto shrink_to_fit = [&](const BlockManager::PrefixMatch& m, int avail) -> bool
+            {
+                const int floor_blocks = (m.num_matched_tokens + blk_size - 1) / blk_size;
+                int active_hit = 0;
+                for(int id : m.cached_blocks)
+                {
+                    if(allocator->get_block(id).ref_count > 0) ++active_hit;
+                }
+                const int max_target = avail + active_hit;
+                if(max_target < floor_blocks) return false; // 连前缀都放不下
+                const int max_chunk = max_target * blk_size - m.num_matched_tokens;
+                if(max_chunk < 1) return false; // 一个 token 都塞不进
+                chunk_new = std::min(chunk_new, max_chunk);
+                return chunk_new > 0;
+            };
+
+            int block_needed = compute_need(match);
+            bool preempted_here = false;
+            while(overcommit && block_needed > 0 &&
+                  block_needed + watermark > allocator->num_free_blocks())
+            {
+                // 每次抢占都会把牺牲者的块归还为空闲，空闲块数单调增加，循环必然终止。
+                // 牺牲者可能已经在本步的 batch 里（阶段二调度过），必须同时把它摘出来，
+                // 否则 execute 会对已 release 的请求再采样（token 流会缺一个）。
+                Request* victim = preempt(cur_step);
+                if(victim == nullptr) break;
+                preempted_here = true;
+                ++output.num_preemptions;
+                scrub_scheduled(output, victim);
+                // 抢占可能让"原本被他人共享的命中块"变成空闲块，active_hit 随之改变，必须重算
+                match = manager_.match_prefix(temp->all_tokens);
+                block_needed = compute_need(match);
             }
 
-            const int new_len = cached_tokens + chunk_new;
-            const int target_blocks = (new_len + blk_size - 1) / blk_size;
-            int active_hit = 0;
-            for(int id : match.cached_blocks)
+            // 装不下时先尝试缩小本步 chunk（而不是把整条请求退回去）
+            if(config_.enable_adaptive_admission && chunked && block_needed > 0 &&
+               block_needed + watermark > allocator->num_free_blocks())
             {
-                if(allocator->get_block(id).ref_count > 0) ++active_hit;
+                if(!shrink_to_fit(match, allocator->num_free_blocks() - watermark))
+                {
+                    waiting_queue_.push_front(temp);
+                    break;
+                }
+                // 注意：必须用收缩后的 chunk_new 重新算需求，不能调 compute_need()
+                // —— 后者会按预算把 chunk_new 重新放大，收缩就白做了
+                block_needed = need_for(match, chunk_new);
             }
-            const int block_needed = target_blocks - active_hit;
-            if(block_needed + watermark > allocator->num_free_blocks()) break; // 空间不足则停止准入，避免大请求饥饿
+
+            // 预算耗尽 / 池子真的装不下（连抢占都腾不出来）：放回队首，等下一轮
+            if(block_needed < 0 || block_needed + watermark > allocator->num_free_blocks())
+            {
+                waiting_queue_.push_front(temp);
+                break;
+            }
 
             int out_cached = 0;
             int out_computed = 0;
             bool ok = prefill_chunk(*temp, chunk_new, manager_, &match, &out_cached, &out_computed);
-            assert(ok);
+            if(!ok) // 理论上块已预留，失败说明被外部占用，安全退回等待队列
+            {
+                waiting_queue_.push_front(temp);
+                break;
+            }
             temp->s = ReqState::RUNNING;
             if(temp->admit_step < 0) temp->admit_step = cur_step;
-            waiting_queue_.pop_front();
             running_queue_.push_back(temp);
 
-            output.prefill_reqs.push_back(SchedulerOutput::ScheduledPrefill{temp, out_cached, out_computed, true});
+            // 新准入的这一 chunk 全部落在 prompt 范围内（前缀命中部分不计入计算量）
+            output.work.push_back(
+                SchedulerOutput::ScheduledWork{temp, out_cached, out_computed, out_computed, true});
             output.num_prefill_tokens += out_computed;
             if(chunked) remaining_budget -= out_computed;
+            if(temp->num_pending_tokens() == 0) output.sample_reqs.push_back(temp);
+
+            if(preempted_here)
+            {
+                // 本步已为这次准入牺牲了在跑的请求：停止继续准入，避免同一步内来回抢
+                output.preempted = true;
+                break;
+            }
         }
     }
 
@@ -438,9 +603,9 @@ void Scheduler::execute_locked(SchedulerOutput& output)
 {
     const int cur_step = static_cast<int>(num_steps_.load());
 
-    // 阶段四：先跑并行采样（不持任何锁，Worker 只读 decode_reqs、各写各的下标）
+    // 阶段四：先跑并行采样（不持任何锁，Worker 只读 sample_reqs、各写各的下标）
     std::vector<int> new_tokens;
-    sample_batch_parallel(output.decode_reqs, new_tokens);
+    sample_batch_parallel(output.sample_reqs, new_tokens);
 
     std::vector<std::promise<void>> finished;
     for(auto& p : output.aborted_promises)
@@ -450,12 +615,14 @@ void Scheduler::execute_locked(SchedulerOutput& output)
     {
         std::unique_lock<std::mutex> lock(state_mutex_); // pending_ 与 running_queue_
 
-        for(int i = 0; i < static_cast<int>(output.decode_reqs.size()); i++)
+        for(int i = 0; i < static_cast<int>(output.sample_reqs.size()); i++)
         {
-            auto& req = output.decode_reqs[i];
+            auto& req = output.sample_reqs[i];
             int new_token = new_tokens[i];
             if(req->first_token_step < 0) req->first_token_step = cur_step;
-            append_token(manager_, *req, new_token);
+            // 只登记 token，不算 KV —— 它的 KV 在下一步作为 1 token 的 chunk 计算，
+            // 这样 prefill 与 decode 走完全相同的调度/计算路径（vLLM v1 模型）
+            commit_sampled_token(*req, new_token);
             req->num_generated_tokens++;
 
             if(req->num_generated_tokens >= req->max_new_tokens)

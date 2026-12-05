@@ -291,11 +291,13 @@ void test_metrics_self_consistency()
     EXPECT_TRUE(alloc.num_evictions() <= alloc.num_allocations());
     EXPECT_TRUE(alloc.num_revivals() <= mgr.prefix_cache_hits());
 
-    // 步数戳合法性：admit_step >= 0，first_token_step > admit_step，finish_step >= first_token_step
+    // 步数戳合法性：admit_step >= 0，first_token_step >= admit_step，finish_step >= first_token_step
+    // 注：vLLM v1 模型下 prefill 完成的那一步就会产出首 token，所以允许 first_token_step == admit_step
+    // （旧模型要求严格大于，因为要多走一步 decode 才出首 token）
     for(const auto& r : reqs)
     {
         EXPECT_TRUE(r->admit_step >= 0);
-        EXPECT_TRUE(r->first_token_step > r->admit_step);
+        EXPECT_TRUE(r->first_token_step >= r->admit_step);
         EXPECT_TRUE(r->finish_step >= r->first_token_step);
     }
     EXPECT_EQ(alloc.num_free_blocks(), 16);

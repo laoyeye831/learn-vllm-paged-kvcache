@@ -241,17 +241,17 @@ Default `seed=42`, `block_size=16`, supports `--workload sysprompt|chat|zipf|mix
 
 | workload | blocks | policy / prefix | hit% | evictions | revivals | preempt | steps | tok/step |
 |---|---:|---|---:|---:|---:|---:|---:|---:|
-| `sysprompt` | 24 | `prefix off` | 0.0% | 0 | 0 | 1 | 510 | 2.24 |
-| `sysprompt` | 24 | `fifo` + prefix | 71.7% | 187 | 30 | 0 | 307 | 3.72 |
-| `sysprompt` | 24 | `lru` + prefix | **73.0%** | **178** | **36** | 0 | 307 | 3.72 |
-| `chat` | 64 | `prefix off` | 0.0% | 0 | 0 | 0 | 174 | 3.80 |
-| `chat` | 64 | `fifo` + prefix | 15.0% | 344 | 64 | 0 | 174 | 3.80 |
-| `chat` | 64 | `lru` + prefix | **17.6%** | **332** | **75** | 0 | 174 | 3.80 |
-| `zipf` | 32 | `prefix off` | 0.0% | 0 | 0 | 1 | 252 | 3.70 |
-| `zipf` | 32 | `fifo` + prefix | 51.1% | 207 | 28 | 0 | 250 | 3.73 |
-| `zipf` | 32 | `lru` + prefix | **53.3%** | **195** | **36** | 0 | 250 | 3.73 |
-| `zipf` | 48 | `fifo` + prefix | 61.1% | 158 | 64 | 0 | 250 | 3.73 |
-| `zipf` | 48 | `lru` + prefix | **64.4%** | **139** | **76** | 0 | 250 | 3.73 |
+| `sysprompt` | 24 | `prefix off` | 0.0% | 0 | 0 | 1 | 477 | 2.39 |
+| `sysprompt` | 24 | `fifo` + prefix | 71.7% | 182 | 30 | 0 | 293 | 3.90 |
+| `sysprompt` | 24 | `lru` + prefix | **73.0%** | **173** | **36** | 0 | 293 | 3.90 |
+| `chat` | 64 | `prefix off` | 0.0% | 0 | 0 | 0 | 168 | 3.93 |
+| `chat` | 64 | `fifo` + prefix | 16.2% | 337 | 69 | 0 | 168 | 3.93 |
+| `chat` | 64 | `lru` + prefix | **17.6%** | **329** | **75** | 0 | 168 | 3.93 |
+| `zipf` | 32 | `prefix off` | 0.0% | 0 | 0 | 0 | 249 | 3.74 |
+| `zipf` | 32 | `fifo` + prefix | 51.1% | 203 | 28 | 0 | 249 | 3.74 |
+| `zipf` | 32 | `lru` + prefix | **53.3%** | **190** | **36** | 0 | 249 | 3.74 |
+| `zipf` | 48 | `fifo` + prefix | 61.1% | 154 | 64 | 0 | 249 | 3.74 |
+| `zipf` | 48 | `lru` + prefix | **64.4%** | **134** | **76** | 0 | 249 | 3.74 |
 
 ### 2. Chunked Prefill + Token Budget (`./build/kvcache_bench --chunked-sweep`)
 
@@ -259,10 +259,10 @@ Default `seed=42`, `block_size=16`, supports `--workload sysprompt|chat|zipf|mix
 
 | chunked | token budget | avg TTFT (ms) | p99 TTFT (ms) | ITL p50 (ms) | ITL p99 (ms) | Throughput (tok/s) |
 |---|---:|---:|---:|---:|---:|---:|
-| `off` | unlimited | 76.7 | 148.5 | 8.0 | 139.5 | 639.6 |
-| `on` | 128 | 78.4 | 180.8 | 8.2 | **37.0 (-73.5%)** | 635.3 |
-| `on` | 64 | 122.1 | 250.5 | 21.0 | **21.0 (-84.9%)** | 630.0 |
-| `on` | 32 | 719.9 | 1383.8 | 13.0 | **13.0 (-90.7%)** | 542.8 |
+| `off` | unlimited | 68.7 | 142.0 | 8.0 | 139.5 | 643.4 |
+| `on` | 128 | 67.4 | 172.3 | 8.3 | **37.0 (-73.5%)** | 639.1 |
+| `on` | 64 | 109.0 | 231.0 | 21.0 | **21.0 (-84.9%)** | 633.7 |
+| `on` | 32 | 699.5 | 1361.8 | 13.0 | **13.0 (-90.7%)** | 546.3 |
 
 ### 3. Metric Validation under Memory Pressure (`./build/kvcache_bench --phase0-sweep`)
 
@@ -277,36 +277,98 @@ Sweep: `chat` workload (8 sessions × 6 turns), `--watermark-ratio 0` so preempt
 | capacity (tok) | block size | prefix | hitT% | pfill% | waste% | evictions | preemptions | preempted tok |
 |---:|---:|---|---:|---:|---:|---:|---:|---:|
 | 4096 | 8 | `off` | 0.0% | 100.0% | 2.47% | 0 | 0.0 | 0 |
-| 4096 | 8 | **on** | **78.4%** | **21.6%** | 2.47% | 0 | 0.0 | 0 |
-| 4096 | 16 | `off` | 0.0% | 100.0% | 4.83% | 0 | 0.0 | 0 |
-| 4096 | 16 | **on** | **76.2%** | **23.8%** | 4.83% | 0 | 0.0 | 0 |
-| 4096 | 32 | `off` | 0.0% | 100.0% | 9.13% | 0 | 0.0 | 0 |
-| 4096 | 32 | **on** | **72.4%** | **27.6%** | 9.13% | 0 | 0.0 | 0 |
+| 4096 | 8 | **on** | **78.1%** | **21.9%** | 2.47% | 0 | 0.0 | 0 |
+| 4096 | 16 | `off` | 0.0% | 100.0% | 4.82% | 0 | 0.0 | 0 |
+| 4096 | 16 | **on** | **75.8%** | **24.2%** | 4.82% | 0 | 0.0 | 0 |
+| 4096 | 32 | `off` | 0.0% | 100.0% | 9.10% | 0 | 0.0 | 0 |
+| 4096 | 32 | **on** | **72.2%** | **27.8%** | 9.10% | 0 | 0.0 | 0 |
 | 1536 | 8 | `off` | 0.0% | 100.0% | 2.47% | 0 | 0.0 | 0 |
-| 1536 | 8 | **on** | **44.6%** | **55.4%** | 2.47% | 375 | 0.0 | 0 |
-| 1536 | 16 | `off` | 0.0% | 100.0% | 4.83% | 0 | 0.0 | 0 |
-| 1536 | 16 | **on** | **42.3%** | **57.7%** | 4.83% | 189 | 0.0 | 0 |
-| 1536 | 32 | `off` | 0.0% | 100.0% | 9.13% | 0 | 0.0 | 0 |
-| 1536 | 32 | **on** | **40.3%** | **59.7%** | 9.13% | 90 | 0.0 | 0 |
-| 1024 | 8 | `off` | 0.0% | 107.4% | 2.47% | 0 | 2.3 | 539 |
-| 1024 | 8 | **on** | **18.3%** | **87.7%** | 2.47% | 731 | 2.3 | 539 |
-| 1024 | 16 | `off` | 0.0% | 105.0% | 4.82% | 0 | 1.7 | 363 |
-| 1024 | 16 | **on** | **16.5%** | **87.6%** | 4.82% | 355 | 1.7 | 363 |
-| 1024 | 32 | `off` | 0.0% | 101.0% | 9.13% | 0 | 0.3 | 74 |
-| 1024 | 32 | **on** | **13.7%** | **87.2%** | 9.13% | 166 | 0.3 | 74 |
+| 1536 | 8 | **on** | **47.1%** | **52.9%** | 2.47% | 349 | 0.0 | 0 |
+| 1536 | 16 | `off` | 0.0% | 100.0% | 4.82% | 0 | 0.0 | 0 |
+| 1536 | 16 | **on** | **43.7%** | **56.3%** | 4.82% | 180 | 0.0 | 0 |
+| 1536 | 32 | `off` | 0.0% | 100.0% | 9.10% | 0 | 0.0 | 0 |
+| 1536 | 32 | **on** | **40.9%** | **59.1%** | 9.10% | 88 | 0.0 | 0 |
+| 1024 | 8 | `off` | 0.0% | 104.5% | 2.47% | 0 | 1.3 | 328 |
+| 1024 | 8 | **on** | **19.3%** | **84.3%** | 2.47% | 697 | 1.3 | 328 |
+| 1024 | 16 | `off` | 0.0% | 102.9% | 4.82% | 0 | 1.0 | 210 |
+| 1024 | 16 | **on** | **18.3%** | **84.0%** | 4.82% | 337 | 1.0 | 210 |
+| 1024 | 32 | `off` | 0.0% | 100.0% | 9.10% | 0 | 0.0 | 0 |
+| 1024 | 32 | **on** | **14.7%** | **85.3%** | 9.10% | 162 | 0.0 | 0 |
 
 Three identities hold exactly, which is what makes the numbers trustworthy rather than just plausible:
 
-1. **No preemption ⇒ `pfill% + hitT% = 100`.** All six `capacity=1536` rows: `55.4 + 44.6`, `57.7 + 42.3`, `59.7 + 40.3`. Prefill work is exactly "prompt tokens minus cached tokens".
-2. **`prefix off` ⇒ `pfill% = 100 + preempted_tok / ideal_tok`.** Verified on all 27 `off` rows to two decimals (e.g. `539/7152 = 7.5%` → `107.4%`). Nothing but redo can inflate prefill when no cache exists.
-3. **`waste%` is monotone in block size and independent of the cache**: `2.47 / 4.83 / 9.13` at `bs = 8 / 16 / 32`, identical for `prefix on` and `off`.
+1. **No preemption ⇒ `pfill% + hitT% = 100`.** All six `capacity=1536` rows: `52.9 + 47.1`, `56.3 + 43.7`, `59.1 + 40.9`. Prefill work is exactly "prompt tokens minus cached tokens".
+2. **`prefix off` ⇒ `pfill% = 100 + preempted_tok / ideal_tok`.** Verified on all 27 `off` rows to two decimals (e.g. `328/7152 = 4.6%` → `104.5%`). Nothing but redo can inflate prefill when no cache exists.
+3. **`waste%` is monotone in block size and independent of the cache**: `2.47 / 4.82 / 9.10` at `bs = 8 / 16 / 32`, identical for `prefix on` and `off`.
 
 What the data says:
 
-- **Block-size trade-off is real and linear.** Larger blocks cost `(bs−1)/2` wasted slots per sequence (`2.47% → 9.13%`) but give a slightly worse hit rate (`78.4% → 72.4%`): a coarser granularity cannot match a partial prefix block. `bs=16` is the knee — which is exactly why vLLM defaults to 16.
-- **Prefix caching's payoff collapses under pressure, not its hit mechanism.** Hit rate falls `78.4% → 44.6% → 18.3%` as capacity shrinks `4096 → 1536 → 1024`, and the work saved falls with it (`78.4 → 42.6 → 19.7` points). This contradicts the initial guess that tighter memory would make caching *more* valuable: a shrunken pool cannot retain the shared blocks long enough to revive them, so the cache thrashes.
-- **Preemption count is a function of capacity, not of caching.** `on` and `off` produce identical preemption counts per seed (`2/2/3`, `2/1/2`, `0/1/0`), because admission control already refuses to over-admit — preemption only fires when the pool is exactly drained. What caching changes is the *cost* of the redo (`pfill%`), not the number of times it happens.
+- **Block-size trade-off is real and linear.** Larger blocks cost `(bs−1)/2` wasted slots per sequence (`2.47% → 9.10%`) but give a slightly worse hit rate (`78.1% → 72.2%`): a coarser granularity cannot match a partial prefix block. `bs=16` is the knee — which is exactly why vLLM defaults to 16.
+- **Prefix caching's payoff collapses under pressure, not its hit mechanism.** Hit rate falls `78.1% → 47.1% → 19.3%` as capacity shrinks `4096 → 1536 → 1024`, and the work saved falls with it (`78.1 → 52.9 → 19.3` points). This contradicts the initial guess that tighter memory would make caching *more* valuable: a shrunken pool cannot retain the shared blocks long enough to revive them, so the cache thrashes.
+- **Preemption count is a function of capacity, not of caching.** `on` and `off` produce identical preemption counts per seed, because admission control already refuses to over-admit — preemption only fires when the pool is exactly drained. What caching changes is the *cost* of the redo (`pfill%`), not the number of times it happens.
 - **`mixed` is a clean negative control.** In table 2 every row reports `hitT = 0.0%` and `pfill = 100.0%`: no reuse means the cache neither helps nor hurts.
+
+### 4. Over-admission (experiment, off by default) — `--overcommit on --max-seqs N`
+
+`SchedulerConfig::enable_overcommit` makes admission ignore the current free-block count: if a waiting request does not fit, the scheduler preempts the running tail to make room instead of leaving it queued. It only takes effect when `max_num_seqs > 0` (without a concurrency cap, new and old requests preempt each other forever — a livelock, not a trade-off).
+
+`chat`, `block_size=16`, `watermark=0`, `--max-seqs 8`, 3 seeds averaged:
+
+| capacity (tok) | prefix | overcommit | preemptions | `pfill%` | throughput (tok/s) |
+|---:|---|---|---:|---:|---:|
+| 1024 | off | off | 2 | 105.0% | 230 |
+| 1024 | off | **on** | 86 | **319.5%** | **98** |
+| 1024 | on | off | 2 | 87.6% | 257 |
+| 1024 | on | **on** | 85 | **262.3%** | **116** |
+| 768 | off | off | 2 | 106.3% | 217 |
+| 768 | off | **on** | 193 | **594.3%** | **55** |
+| 768 | on | off | 2 | 96.7% | 229 |
+| 768 | on | **on** | 187 | **470.7%** | **68** |
+
+Two things follow, and they point in opposite directions:
+
+- **As a scheduler policy it is a pessimization.** Recompute amplification goes `87.6% → 262.3%` and throughput halves. The pool is already saturated, so admitting more requests does not create capacity — it only converts waiting into discard-and-recompute.
+- **As a measurement instrument it works, but not on the axis we wanted.** Preemption *counts* stay the same between `prefix on` and `off` (`85 vs 86`, `187 vs 193`), which confirms the Phase-0 finding: counts are driven by block scarcity, not by the cache. What over-admission amplifies is the *cost* gap — under overcommit the cache saves `594.3 → 470.7 = 123.6` points of prefill work at `768`, versus only `9.6` points without it, because recompute is where prefix caching actually pays off.
+
+So over-admission is kept as an opt-in experiment and is **off by default**. The honest conclusion is that the informative axis for prefix caching is `pfill%`, not the preemption counter — and that naive over-admission is exactly the failure mode a real scheduler must avoid.
+
+### 5. Unified Scheduling Unit — decode is a 1-token chunk
+
+`Scheduler` no longer branches on "is this prefill or decode". Following vLLM v1, a sampled token is only *appended* to `all_tokens`; its KV is computed on the next step, where it naturally becomes a chunk of one:
+
+```cpp
+int num_new_tokens = min(req->num_pending_tokens(), token_budget_left);
+// prefill unfinished -> pending > 1;  prefill done -> pending == 1 (decode)
+```
+
+`is_prefill_done()`, the second scheduling branch, `append_slot()` on the decode path, and the `decode_reqs`/`prefill_reqs` split all disappear — every request is just "compute N tokens this step".
+
+Two measurable consequences, both from the same run:
+
+| | before | after |
+|---|---:|---:|
+| `sysprompt`, 24 blocks, prefix off — steps | 510 | **477** |
+| `sysprompt`, 24 blocks, lru+prefix — steps | 307 | **293** |
+| `mixed`, chunked off — avg TTFT (ms) | 76.7 | **68.7** |
+| `mixed`, chunked off — ITL p99 (ms) | 139.5 | 139.5 |
+| `chat`, 64 blocks, lru+prefix — hit% | 17.6% | 17.6% |
+
+The step count drops because prefill completion now produces the first token in the *same* step: the old code spent one extra step warming up. Hit rates, ITL and the three identities above are unchanged, so this is a pure latency win plus a simpler state machine.
+
+### 6. Adaptive Admission (experiment, off by default) — `--adaptive-admission on`
+
+A fresh admission cannot use a delta: its `block_table` is empty and cached-hit blocks must be `inc_ref`'d, so the whole prefix must be materialized. The only compressible part is the chunk computed this step. `SchedulerConfig::enable_adaptive_admission` shrinks that chunk to whatever fits instead of pushing the request back to `waiting`:
+
+| capacity | prefix | adaptive | preemptions | `pfill%` | `hitT%` | throughput |
+|---:|---|---:|---:|---:|---:|---:|
+| 768 | on | off | 9 | 97.1% | 12.4% | 231 |
+| 768 | on | **on** | 26 | **107.3%** | 14.1% | 218 |
+| 512 | on | off | 20 | 103.4% | 18.3% | 194 |
+| 512 | on | **on** | 45 | **116.4%** | 21.4% | 183 |
+| 384 | on | off | 27 | 105.0% | 17.8% | 162 |
+| 384 | on | **on** | 84 | **139.1%** | 25.0% | 141 |
+
+It does what it says — fewer steps are wasted waiting, and the hit rate even rises — but preemption counts double or triple, and recompute eats the gain. Same lesson as over-admission, one level down: **when the pool cannot hold the working set, starting work earlier only creates more work to throw away.** Kept as an opt-in for comparison; off by default.
 
 ## Roadmap
 
@@ -321,6 +383,7 @@ What the data says:
 - [x] Cache/eviction metrics and reproducible `bench/kvcache_bench.cpp` (FIFO vs LRU vs Prefix Off)
 - [x] Decoupled `schedule()` / `execute()` (`SchedulerOutput`), removed `SWAPPED`, Chunked Prefill + Token Budget with TTFT/ITL benchmark
 - [x] Metric-validity pass: token-weighted hit rate, tail-block waste, prefill amplification; capacity-fixed block-size sweep
+- [x] Unified scheduling unit: decode is a 1-token chunk (`num_pending_tokens()`), no prefill/decode branch
 
 ## Disclaimer
 

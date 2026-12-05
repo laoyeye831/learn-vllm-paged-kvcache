@@ -77,7 +77,8 @@ struct PhysicalBlock {
 | `slot_mapping` | 本步要写入的物理槽号（**每步重置，只含当前 token**，不是历史累积） |
 | `all_tokens` | prompt + 已生成的 token，用于重算与哈希 |
 | `sequence_length` | 当前已落盘 KV 的序列长度（与 `num_computed_tokens` 同步；被抢占后由 `release()` 清零） |
-| `num_computed_tokens` | 已完成 prefill/decode KV 计算的 token 数；`< all_tokens.size()` 表示处于分块预填充中途 |
+| `num_computed_tokens` | 已完成 prefill/decode KV 计算的 token 数；`< all_tokens.size()` 表示还有 token 待算（prefill 中途或刚采样未算） |
+| `num_prompt_tokens` | 原始 prompt 长度，首次 prefill 时固定；抢占重算不覆盖，用于区分 prompt 计算与生成 token 计算 |
 | `num_cached_blocks` | `block_table` 开头已命中 / 已注册进缓存的块数 |
 | `s` | `WAITING` / `RUNNING` / `FINISHED` / `ABORTED`（v0.4.0 已移除未使用的 `SWAPPED`） |
 | `max_new_tokens` / `num_generated_tokens` | 生成长度预算与实际进度（调度与终止条件） |
@@ -134,9 +135,21 @@ v0.4.0 将原来的单体 `step()` 拆分为 `schedule()`（决策）与 `execut
 | 阶段 | 所属函数 | 动作 | 关键点 |
 |---|---|---|---|
 | ① 准入 | `schedule()` | `inbox_` → `waiting_queue_` | `ceil((N+max_new)/block_size) > num_blocks - watermark` 直接判死；被拒请求标 `ABORTED` 并把 promise 存入 `output.aborted_promises` |
-| ② 运行优先（Decode + 分块续算） | `schedule()` | 遍历 `running_queue_` | **running 优先**：若 `!req->is_prefill_done()` 则推进 `prefill_chunk` 续算，否则 `append_slot` 加入 `decode_reqs`；空间不足时抢占队尾（允许抢占 prefill 到一半的请求，释放块并清零 `num_computed_tokens`，已登记满块仍留在 `CACHED` 链中待续算复用） |
-| ③ 准入新请求 | `schedule()` | `waiting_queue_` → `running_queue_` | 仅在未抢占时执行，同时受 `max_num_seqs`、剩余 `token_budget` 与块水位约束；支持 `waiting_token_reserve` 为等待队列预留最小预算防饥饿 |
-| ④ 执行与后处理 | `execute()` | 采样 + 追加 token + 通知 | 锁外并行采样 `decode_reqs`；`append_token` 并释放 `FINISHED` 请求；更新 `last_step_*_tokens` → `step_hook_` → 锁外兑现全部 promise |
+| ② 运行优先 | `schedule()` | 遍历 `running_queue_` | **running 优先**，且**没有 prefill/decode 分支**：每个请求本步算 `num_pending_tokens()` 个 token（decode 恰为 1，见下节），统一走 `prefill_chunk()`；块需求按增量计算（`chunk_extra_blocks()`）；空间不足时抢占队尾（允许抢占 prefill 到一半的请求，释放块并清零 `num_computed_tokens`，已登记满块仍留在 `CACHED` 链中待续算复用） |
+| ③ 准入新请求 | `schedule()` | `waiting_queue_` → `running_queue_` | 仅在未抢占时执行，同时受 `max_num_seqs`、剩余 `token_budget` 与块水位约束；支持 `waiting_token_reserve` 防饥饿、`enable_adaptive_admission` 收缩 chunk 与 `enable_overcommit` 抢占腾位 |
+| ④ 执行与后处理 | `execute()` | 采样 + 提交 token + 通知 | 锁外并行采样 `sample_reqs`；`commit_sampled_token()` 只登记 token（KV 留到下一步）、释放 `FINISHED` 请求；更新 `last_step_*_tokens` → `step_hook_` → 锁外兑现全部 promise |
+
+### 为什么没有 prefill / decode 分支
+
+采样与计算被拆开：`commit_sampled_token()` 只把 token 追加进 `all_tokens`，不推进 `num_computed_tokens`。于是
+
+```text
+num_pending_tokens() = all_tokens.size() - num_computed_tokens
+  prefill 未完成 -> 剩余未算 token 数（> 1）
+  prefill 已完成 -> 恰为 1（上一步采样、等待算 KV 的 token）
+```
+
+decode 因此就是 **1 token 的 chunk**，与分块续算共用 `prefill_chunk()` 与同一套块分配逻辑（vLLM v1 的 `num_scheduled_tokens` 模型）。副作用有两个：prefill 完成的那一步就能产出首 token（TTFT 少一步）；`Request::num_prompt_tokens` 记录原始 prompt 长度，用于把一次计算按位置拆成 prompt 部分与生成 token 部分。`SchedulerOutput` 因此只有一份计算清单 `work` 和一份采样清单 `sample_reqs`。
 
 两个「反直觉」的设计值得单独说明：
 
@@ -145,6 +158,36 @@ v0.4.0 将原来的单体 `step()` 拆分为 `schedule()`（决策）与 `execut
 
 **为什么阶段三要「没抢占才进新请求」？**
 发生抢占说明显存已经紧张，此时再放进新请求只会引发连锁抢占，把刚被抢占的请求又挤出去。等下一轮空间释放后再准入，抖动更小。
+
+### 决策输入快照与读写集合（3a）
+
+`schedule_locked()` 现在先取一份 `ScheduleSnapshot`（`take_snapshot_locked()`），把决策所需的只读输入显式拷贝出来：
+
+| 快照字段 | 来源 |
+|---|---|
+| `block_size` / `watermark` / `chunked` / `token_budget` / `max_num_seqs` / `waiting_reserve` | 配置与 `BlockManager`（本步内不变） |
+| `num_blocks` / `num_free_blocks` | `BlockAllocator`（`num_free_blocks` 会被抢占改变，**写后须重读活值**） |
+| `cur_step` | `num_steps_` |
+| `running_size` / `waiting_size` | 两个队列长度 |
+| `running[i]`（`RequestView`） | `all_tokens.size()`、`num_computed_tokens`、`num_prompt_tokens`、`block_table.size()`、尾块 `ref_count`、`admit_step` |
+| `waiting` | 等待队列的 `shared_ptr` 拷贝（**仅用于判断有无候选**；出队顺序仍读活队列） |
+
+要点有三条：
+
+1. **快照时点在阶段一结束之后、阶段二开始之前**。此时收件箱已清空、等待队列就绪、running 请求尚未被本步改动，因此它精确等于「决策应该看到的状态」。
+2. **快照只做拷贝，不做变更**。块分配、`prefill_chunk()`、抢占仍直接作用于活的 `Request` / `BlockAllocator`。凡是写之后还要再判断的地方一律重读活值并在代码里标注「活值」——例如 `prompt_before/after` 必须读 `req->num_computed_tokens`，因为 `prefill_chunk()` 刚推进过它。
+3. **`chunk_extra_blocks()` 改成只吃 `RequestView`**，不再读活 `Request`。这样"一个请求还要几个块"这个判断变成了纯函数，是决策可以与状态分离的直接证据。
+
+**读写集合清单**（流水线化 3b/3c 必须保护的最小集合）：
+
+| 阶段 | 读 | 写 |
+|---|---|---|
+| ① 收件箱 | `inbox_`、`pending_`、配置 | `inbox_`（清空）、`waiting_queue_`、`pending_`（摘除被拒）、`unfinished` |
+| ② running | **快照** + 活 `num_free_blocks` | `running_queue_`（抢占弹尾）、`waiting_queue_`（牺牲者压头）、`num_computed_tokens`、`block_table`、`hash_to_block_`、`num_preemptions_`、`num_preempted_tokens_` |
+| ③ 准入 | **快照** + 活 `waiting_queue_` 队首、活 `num_free_blocks`、`match_prefix()`（读 `hash_to_block_` + 块 `ref_count`） | `waiting_queue_`（出队/退回）、`running_queue_`（入队）、同上分配相关 |
+| ④ execute | `output` | `all_tokens`、`num_generated_tokens`、`running_queue_`（移除完成者）、`pending_`、`unfinished`、`hash_to_block_` |
+
+结论很清楚：**②③ 的"读"可以被快照覆盖，但"写"与 ④ 的"写"落在同一批对象上**。这就是 3b 必须先解决的冲突——参见 DEVLOG Day 14 的结论。
 
 ## 4. 三态模型、LRU 单链与写时复制
 
