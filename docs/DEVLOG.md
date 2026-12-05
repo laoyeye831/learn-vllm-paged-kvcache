@@ -165,3 +165,38 @@
 
 **验证**：Windows/MSVC 与 WSL GCC 全量 7 个用例通过；WSL clang + TSan 重编 6 个测试二进制，`lock-order-inversion` 告警数为 0（改造前 `scheduler_test` 稳定复现并 `rc=66` 退出）。
 
+
+---
+
+## Day 11（v0.4.2 Phase 0：指标口径与 chat 子集验证）
+
+**目标**：在铺满 block_size × prefix × 容量矩阵之前，先把**度量口径**修正清楚，并用 `chat` 单 workload 的子集跑一遍，确认指标能给出可解释、可自校验的趋势。这一阶段刻意不出图、不进 CI。
+
+**产出**：`bench/kvcache_bench.cpp` 新增 `--capacity-tokens` / `--watermark-ratio` / `--phase0-sweep`，输出新增 `hit_tok_pct` / `prefill_tok` / `ideal_tok` / `pfill_amp_pct` / `preempted_tok` / `waste_pct` / `block_size` / `capacity_tokens`；核心代码只动 `Scheduler::preempt()` 三行。
+
+### 口径修正：三个原本会给出错误结论的地方
+
+- **「显存碎片率」不能报外部碎片**：PagedAttention 的定义性性质就是消除外部碎片（所有块等大，任何空闲块可装任何 token 位置），该指标恒为 0，换任何配置都是直线。真正随配置变化的是**尾块内部碎片**：`Σ(block_table.size() × bs − num_computed_tokens)`，即每个序列最后一个块没能用满的槽位。这才是 block_size 的代价。
+- **块命中率跨 block_size 不可比**：`hit_blocks / query_blocks` 在 bs=8 命中 100 块是 800 token，bs=32 是 3200 token。跨档比较必须用**token 加权**命中率。同档内比较块命中率才有效。
+- **抢占「次数」不是代价单位**：抢占一个 4000 token 的请求和 40 token 的请求都只 `+1`。改用**被丢弃的已算 token 数**（`num_computed_tokens` 在 `release()` 前取走），并用 `pfill_amp_pct = Σ实际prefill计算量 / Σprompt长度` 表征真实工作量。
+
+### 两个隐蔽的对照组污染，已修
+
+- **固定 `--blocks` 换 `block_size` 等于偷偷换显存**：`blocks=256` 在 bs=16 是 4096 token 容量，bs=8 只有 2048，结论会反。改为 `--capacity-tokens` 反推 `blocks = capacity / block_size`。
+- **绝对块数水位在 bs 变化时占比不同**：`min(watermark, blocks/4)` 在 bs=8 是 0.8%、bs=32 是 3%，等于同时改了安全余量。改用 `--watermark-ratio`。
+- 顺带把 `gen_sysprompt` / `gen_chat` / `gen_zipf` 里 `opt.block_size * N` 的初始长度改成常量（96 / 32 / 64，正好等于 bs=16 的旧值）。否则 block_size 扫描时 workload 本身也在变，A/B 是假的。已验证 `--sweep` 与 `--chunked-sweep` 的输出与 README 旧表逐行一致。
+
+### 结果：三条恒等式与两个预期之外
+
+恒等式（全部精确成立，这才是数字可信而非「看起来合理」的依据）：
+
+1. **无抢占 ⇒ `pfill% + hitT% = 100`**：容量 1536 三档分别是 `55.4+44.6` / `57.7+42.3` / `59.7+40.3`。prefill 工作量 = prompt token − 缓存命中 token。
+2. **`prefix off` ⇒ `pfill% = 100 + preempted_tok / ideal_tok`**：27 行 `off` 全部两位数对得上（如 `539/7152 = 7.5%` → `107.4%`）。没有缓存时，抬高 prefill 的只可能是重算。
+3. **`waste%` 随 block_size 单调、且与缓存无关**：`2.47 / 4.83 / 9.13`（bs=8/16/32），`prefix on` 与 `off` 完全相同。
+
+预期之外的两条，比原假设更有意思：
+
+- **内存越紧，前缀缓存的收益越小，而不是越大**。容量 4096 → 1536 → 1024，命中率 `78.4% → 44.6% → 18.3%`，省下的工作量 `78.4 → 42.6 → 19.7` 个百分点。原先的直觉是「池子越紧，共享块越值钱」，实际是**池子小了根本留不住共享块**，LRU 立刻把它们淘汰掉，缓存退化成纯开销。这也解释了为什么 v0.3.0 的 `--sweep` 表里 chat@24 块的命中率是 0.0。
+- **抢占次数由容量决定，不由缓存决定**。`prefix on/off` 在同档容量下逐 seed 抢占次数完全相同（`2/2/3`、`2/1/2`、`0/1/0`）。原因是准入控制本来就**拒绝超额准入**（`block_needed + watermark > num_free` 就 `break`），抢占只在池子被运行中请求精确耗尽时才触发。所以缓存改变的是重算的**代价**（`pfill%`），不是重算的**次数**。想把「缓存降低抢占」当成结论会是错的。
+
+**遗留**：Phase 1 才铺满四维矩阵（含 `mixed` 阴性对照与 5 seed）、出图、写 `docs/BENCHMARKS.md`。当前 Phase 0 已证明口径可用，可以继续。另注：`--watermark-ratio 0` 是**故意的**，水位的作用本就是避免抢占，要观测抢占机制本身就不能给安全余量；宽松档 peak 仅 ~37%，水位取值不影响该档结果。

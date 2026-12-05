@@ -149,6 +149,9 @@ void Scheduler::preempt()
     assert(victim->num_computed_tokens <= static_cast<int>(victim->all_tokens.size()) &&
            "preempt: victim cannot be recomputed, invalid precondition");
 
+    // 必须在 release() 之前取走进度：release() 会把 num_computed_tokens 清零
+    const uint64_t discarded_tokens = static_cast<uint64_t>(victim->num_computed_tokens);
+
     // 释放victim的资源
     manager_.release(*victim);
     victim->s = ReqState::WAITING;
@@ -156,6 +159,7 @@ void Scheduler::preempt()
     running_queue_.pop_back();
     waiting_queue_.push_front(temp); // 放入队首，以便下次调度时优先执行
     ++num_preemptions_;
+    num_preempted_tokens_ += discarded_tokens;
 }
 
 void Scheduler::worker_loop(int id)

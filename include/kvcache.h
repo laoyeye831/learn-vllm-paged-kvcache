@@ -272,6 +272,7 @@ private:
     std::thread sched_thread_;                        // run() 所在的线程
     int next_arrival_id_{0};                          // 下一个请求的到达顺序编号
     std::atomic<int> num_preemptions_{0};             // 累计抢占次数
+    std::atomic<uint64_t> num_preempted_tokens_{0};   // 抢占丢弃的已算 token 累计（重算工作量上界）
     std::function<int(const Request&)> sample_func_;  // token 采样器函数，外部设置，内部调用
     std::function<void(const Scheduler&)> step_hook_; // 每次 step() 结束后在调度线程调用（调试/不变量检查用）
     struct PendingCompletion
@@ -363,6 +364,9 @@ public:
     }
 
     int num_preemptions() const { return num_preemptions_; }
+    // 抢占丢弃的已算 token 累计：表征"重算"的工作量上界
+    // 注意这是上界——开启前缀缓存时，已登记进 CACHED 的满块可在恢复时复活，实际重算更少
+    uint64_t num_preempted_tokens() const { return num_preempted_tokens_.load(); }
     long long num_steps() const { return num_steps_; }
     int last_step_prefill_tokens() const { return last_step_prefill_tokens_.load(); }
     int last_step_decode_tokens() const { return last_step_decode_tokens_.load(); }

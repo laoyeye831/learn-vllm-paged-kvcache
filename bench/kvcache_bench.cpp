@@ -25,8 +25,10 @@
 struct BenchOptions
 {
     int blocks{32};
+    int capacity_tokens{0}; // >0 时按容量反推 blocks = capacity_tokens / block_size（block_size 扫描必须用它）
     int block_size{16};
     int watermark{4};
+    double watermark_ratio{-1.0}; // >=0 时优先于 watermark（绝对块数），保证不同 block_size 下水位占比一致
     FreePolicy policy{FreePolicy::LRU};
     bool prefix_on{true};
     bool chunked_prefill{false};
@@ -42,6 +44,7 @@ struct BenchOptions
     bool csv{false};
     bool sweep{false};
     bool chunked_sweep{false};
+    bool phase0_sweep{false};
     bool timed{false};
 };
 
@@ -59,6 +62,8 @@ struct BenchResult
     bool chunked_on{false};
     int budget{0};
     int blocks{0};
+    int block_size{0};
+    int capacity_tokens{0};
     uint64_t query_blocks{0};
     uint64_t hit_blocks{0};
     double hit_pct{0.0};
@@ -66,7 +71,15 @@ struct BenchResult
     uint64_t evictions{0};
     uint64_t revivals{0};
     int preemptions{0};
+    uint64_t preempted_tokens{0}; // 抢占丢弃的已算 token 累计（重算上界）
     uint64_t cow_copies{0};
+    // 口径修正后的新指标
+    uint64_t prefill_tokens{0};  // 实际计算的 prefill token 总数（含重算，Σ 每步 last_step_prefill_tokens）
+    uint64_t ideal_tokens{0};    // Σ 各请求 prompt 长度：无缓存、无抢占时需要的 prefill 工作量
+    double prefill_amp_pct{0.0}; // 100 * prefill_tokens / ideal_tokens（<100 表示缓存省了功，>100 表示重算开销）
+    uint64_t waste_tokens{0};    // 时间加权的尾块内部碎片 token 累计
+    uint64_t alloc_tokens{0};    // 时间加权的已分配槽位累计（waste 的分母）
+    double waste_pct{0.0};       // 100 * waste_tokens / alloc_tokens
     double peak_util_pct{0.0};
     double avg_util_pct{0.0};
     double avg_cached_pct{0.0};
@@ -100,12 +113,14 @@ static double percentile(std::vector<double>& vals, double p)
 }
 
 // 1) sysprompt：共享长 system prompt + 独立短问题（中间穿插无前缀冷请求）
+//    注意：prompt 长度必须与 block_size 解耦，否则 block_size 扫描时 workload 本身也在变，结论不可比
 static std::vector<ReqSpec> gen_sysprompt(const BenchOptions& opt)
 {
     std::mt19937 rng(opt.seed);
+    constexpr int kSysPromptTokens = 96; // 等价于旧版 block_size(16) * 6
     std::vector<std::vector<int>> sys_prompts = {
-        random_tokens(rng, opt.block_size * 6, 1, 10000),
-        random_tokens(rng, opt.block_size * 6, 10001, 20000)};
+        random_tokens(rng, kSysPromptTokens, 1, 10000),
+        random_tokens(rng, kSysPromptTokens, 10001, 20000)};
 
     std::uniform_int_distribution<int> q_len(12, 40);
     std::uniform_int_distribution<int> gen_len(8, 20);
@@ -130,15 +145,17 @@ static std::vector<ReqSpec> gen_sysprompt(const BenchOptions& opt)
 }
 
 // 2) chat：多会话多轮对话，离线推演每轮完整历史 prompt（完全确定性）
+//    初始历史固定 32 token（= 旧版 block_size(16) * 2），与 block_size 解耦
 static std::vector<ReqSpec> gen_chat(const BenchOptions& opt)
 {
     std::mt19937 rng(opt.seed);
+    constexpr int kInitialHistoryTokens = 32;
     std::uniform_int_distribution<int> user_len(16, 32);
     std::uniform_int_distribution<int> reply_len(10, 18);
 
     std::vector<std::vector<int>> history(static_cast<size_t>(opt.sessions));
     for(int s = 0; s < opt.sessions; ++s)
-        history[static_cast<size_t>(s)] = random_tokens(rng, opt.block_size * 2, 1, 30000);
+        history[static_cast<size_t>(s)] = random_tokens(rng, kInitialHistoryTokens, 1, 30000);
 
     std::vector<ReqSpec> specs;
     specs.reserve(static_cast<size_t>(opt.sessions * opt.turns));
@@ -176,10 +193,11 @@ static std::vector<ReqSpec> gen_zipf(const BenchOptions& opt)
 {
     std::mt19937 rng(opt.seed);
     constexpr int kDocs = 16;
+    constexpr int kDocTokens = 64; // 等价于旧版 block_size(16) * 4
     std::vector<std::vector<int>> docs;
     docs.reserve(kDocs);
     for(int d = 0; d < kDocs; ++d)
-        docs.push_back(random_tokens(rng, opt.block_size * 4, 1 + d * 2000, 1999 + d * 2000));
+        docs.push_back(random_tokens(rng, kDocTokens, 1 + d * 2000, 1999 + d * 2000));
 
     std::vector<double> weights(kDocs);
     for(int d = 0; d < kDocs; ++d)
@@ -249,6 +267,8 @@ static BenchResult run_once(const BenchOptions& opt, const std::vector<ReqSpec>&
     SchedulerConfig scfg;
     scfg.num_workers = opt.workers;
     scfg.watermark_blocks = std::min(opt.watermark, std::max(0, opt.blocks / 4));
+    // block_size 扫描时必须用比例水位：绝对块数在 bs=8/16/32 下的占比完全不同
+    if(opt.watermark_ratio >= 0.0) scfg.watermark_ratio = opt.watermark_ratio;
     scfg.max_num_batched_tokens = opt.chunked_prefill ? opt.token_budget : 0;
     scfg.enable_chunked_prefill = opt.chunked_prefill;
     scfg.max_num_seqs = opt.max_num_seqs;
@@ -279,6 +299,9 @@ static BenchResult run_once(const BenchOptions& opt, const std::vector<ReqSpec>&
     long long sum_used = 0;
     long long sum_cached_free = 0;
     long long hook_samples = 0;
+    uint64_t prefill_tokens = 0;
+    uint64_t waste_tokens = 0;
+    uint64_t alloc_tokens = 0;
     sched.set_step_hook([&](const Scheduler& s)
                         {
         int used = alloc.num_blocks() - alloc.num_free_blocks();
@@ -286,6 +309,22 @@ static BenchResult run_once(const BenchOptions& opt, const std::vector<ReqSpec>&
         sum_used += used;
         sum_cached_free += alloc.num_free_cached();
         ++hook_samples;
+
+        // 实际 prefill 计算量（分块只计本 chunk，抢占重算会计入，正是我们要度量的）
+        prefill_tokens += static_cast<uint64_t>(s.last_step_prefill_tokens());
+
+        // 尾块内部碎片：PagedAttention 消除了外部碎片，唯一会变的是每个序列最后一个块的槽位浪费
+        // 只统计活跃请求（被抢占的已 release，block_table 为空，天然不贡献浪费）
+        for(const auto& req : s.running())
+        {
+            const uint64_t slots = static_cast<uint64_t>(req->block_table.size()) * static_cast<uint64_t>(opt.block_size);
+            const uint64_t seq = static_cast<uint64_t>(req->num_computed_tokens);
+            if(slots > seq)
+            {
+                waste_tokens += slots - seq;
+                alloc_tokens += slots;
+            }
+        }
 
         const int step_tokens = s.last_step_scheduled_tokens();
         sim_time_ms += kBaseStepMs + kPerTokenMs * static_cast<double>(step_tokens);
@@ -334,6 +373,8 @@ static BenchResult run_once(const BenchOptions& opt, const std::vector<ReqSpec>&
     res.chunked_on = opt.chunked_prefill;
     res.budget = opt.chunked_prefill ? opt.token_budget : 0;
     res.blocks = opt.blocks;
+    res.block_size = opt.block_size;
+    res.capacity_tokens = opt.blocks * opt.block_size;
     res.query_blocks = mgr.prefix_cache_queries();
     res.hit_blocks = mgr.prefix_cache_hits();
     res.hit_pct = res.query_blocks > 0
@@ -346,7 +387,19 @@ static BenchResult run_once(const BenchOptions& opt, const std::vector<ReqSpec>&
     res.evictions = alloc.num_evictions();
     res.revivals = alloc.num_revivals();
     res.preemptions = sched.num_preemptions();
+    res.preempted_tokens = sched.num_preempted_tokens();
     res.cow_copies = mgr.num_cow_copies();
+    res.prefill_tokens = prefill_tokens;
+    for(const auto& sp : specs)
+        res.ideal_tokens += static_cast<uint64_t>(sp.prompt.size());
+    res.prefill_amp_pct = res.ideal_tokens > 0
+                              ? 100.0 * static_cast<double>(res.prefill_tokens) / static_cast<double>(res.ideal_tokens)
+                              : 0.0;
+    res.waste_tokens = waste_tokens;
+    res.alloc_tokens = alloc_tokens;
+    res.waste_pct = alloc_tokens > 0
+                        ? 100.0 * static_cast<double>(waste_tokens) / static_cast<double>(alloc_tokens)
+                        : 0.0;
     res.peak_util_pct = 100.0 * static_cast<double>(peak_used) / static_cast<double>(opt.blocks);
     res.avg_util_pct = hook_samples > 0
                            ? 100.0 * static_cast<double>(sum_used) /
@@ -379,14 +432,15 @@ static void print_header(bool csv, bool timed)
 {
     if(csv)
     {
-        printf("workload,policy,prefix,chunked,budget,blocks,q_blk,hit_blk,hit_pct,evict,revive,preempt,peak_util,steps,gen_tok,tok_per_step,avg_ttft_ms,p99_ttft_ms,itl_p50_ms,itl_p99_ms,throughput_tok_s%s\n",
+        printf("workload,policy,prefix,chunked,budget,blocks,block_size,capacity_tokens,q_blk,hit_blk,hit_pct,evict,revive,preempt,peak_util,steps,gen_tok,tok_per_step,avg_ttft_ms,p99_ttft_ms,itl_p50_ms,itl_p99_ms,throughput_tok_s,hit_tok_pct,prefill_tok,ideal_tok,pfill_amp_pct,preempted_tok,waste_pct%s\n",
                timed ? ",wall_ms" : "");
     }
     else
     {
-        printf("%-9s %-4s %-3s %-3s %4s %4s %6s %6s %5s %5s %4s %6s %6s %7s %7s %7s %7s %8s%s\n",
+        printf("%-9s %-4s %-3s %-3s %4s %4s %6s %6s %5s %5s %4s %6s %6s %7s %7s %7s %7s %8s %7s %6s %7s%s\n",
                "workload", "pol", "pre", "chk", "bgt", "blks", "hit%", "evict", "rev", "preem",
-               "stps", "tok/st", "ttft", "ttft99", "itl50", "itl99", "tok/s", "peak%", timed ? "   ms" : "");
+               "stps", "tok/st", "ttft", "ttft99", "itl50", "itl99", "tok/s", "peak%",
+               "hitT%", "waste%", "pfill%", timed ? "   ms" : "");
     }
 }
 
@@ -394,27 +448,31 @@ static void print_row(const BenchResult& r, bool csv, bool timed)
 {
     if(csv)
     {
-        printf("%s,%s,%s,%s,%d,%d,%llu,%llu,%.2f,%llu,%llu,%d,%.2f,%lld,%lld,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f",
+        printf("%s,%s,%s,%s,%d,%d,%d,%d,%llu,%llu,%.2f,%llu,%llu,%d,%.2f,%lld,%lld,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%llu,%llu,%.2f,%llu,%.2f",
                r.workload.c_str(), r.policy_name.c_str(), r.prefix_on ? "on" : "off",
-               r.chunked_on ? "on" : "off", r.budget, r.blocks,
+               r.chunked_on ? "on" : "off", r.budget, r.blocks, r.block_size, r.capacity_tokens,
                static_cast<unsigned long long>(r.query_blocks), static_cast<unsigned long long>(r.hit_blocks),
                r.hit_pct, static_cast<unsigned long long>(r.evictions),
                static_cast<unsigned long long>(r.revivals), r.preemptions, r.peak_util_pct,
                r.steps, r.gen_tokens, r.tok_per_step,
-               r.avg_ttft_ms, r.p99_ttft_ms, r.itl_p50_ms, r.itl_p99_ms, r.throughput_tok_s);
+               r.avg_ttft_ms, r.p99_ttft_ms, r.itl_p50_ms, r.itl_p99_ms, r.throughput_tok_s,
+               r.hit_tok_pct,
+               static_cast<unsigned long long>(r.prefill_tokens),
+               static_cast<unsigned long long>(r.ideal_tokens), r.prefill_amp_pct,
+               static_cast<unsigned long long>(r.preempted_tokens), r.waste_pct);
         if(timed) printf(",%.2f", r.wall_ms);
         printf("\n");
     }
     else
     {
-        printf("%-9s %-4s %-3s %-3s %4d %4d %5.1f%% %6llu %5llu %5d %4lld %6.2f %6.1f %7.1f %7.1f %7.1f %7.1f %7.1f%%",
+        printf("%-9s %-4s %-3s %-3s %4d %4d %5.1f%% %6llu %5llu %5d %4lld %6.2f %6.1f %7.1f %7.1f %7.1f %7.1f %7.1f%% %6.1f%% %5.2f%% %6.1f%%",
                r.workload.c_str(), r.policy_name.c_str(), r.prefix_on ? "on" : "off",
                r.chunked_on ? "on" : "off", r.budget, r.blocks,
                r.hit_pct, static_cast<unsigned long long>(r.evictions),
                static_cast<unsigned long long>(r.revivals), r.preemptions,
                r.steps, r.tok_per_step,
                r.avg_ttft_ms, r.p99_ttft_ms, r.itl_p50_ms, r.itl_p99_ms, r.throughput_tok_s,
-               r.peak_util_pct);
+               r.peak_util_pct, r.hit_tok_pct, r.waste_pct, r.prefill_amp_pct);
         if(timed) printf(" %6.1f", r.wall_ms);
         printf("\n");
     }
@@ -425,7 +483,10 @@ static void usage(const char* argv0)
     printf("usage: %s [options]\n", argv0);
     printf("  --workload <sysprompt|chat|zipf|mixed>  workload type (default: zipf)\n");
     printf("  --blocks N                              physical block pool size (default: 32)\n");
+    printf("  --capacity-tokens N                     derive blocks = N / block_size (overrides --blocks)\n");
     printf("  --block-size N                          tokens per block (default: 16)\n");
+    printf("  --watermark-ratio R                     watermark as a ratio of total blocks (e.g. 0.1);\n");
+    printf("                                          overrides --watermark, required for block-size sweeps\n");
     printf("  --policy <fifo|lru>                     free block eviction policy (default: lru)\n");
     printf("  --prefix <on|off>                       enable prefix caching (default: on)\n");
     printf("  --chunked <on|off>                      enable chunked prefill (default: off)\n");
@@ -439,6 +500,7 @@ static void usage(const char* argv0)
     printf("  --workers N                             worker threads (default: 1)\n");
     printf("  --sweep                                 run FIFO vs LRU vs prefix-off sweep\n");
     printf("  --chunked-sweep                         run chunked prefill off vs on (TTFT/ITL/throughput)\n");
+    printf("  --phase0-sweep                          chat workload x {block_size} x {prefix} x {capacity} x {seed}\n");
     printf("  --csv                                   CSV output\n");
     printf("  --timed                                 include wall-clock milliseconds\n");
 }
@@ -460,8 +522,12 @@ int main(int argc, char** argv)
 
         if(std::strcmp(argv[i], "--blocks") == 0)
             opt.blocks = std::atoi(next_arg());
+        else if(std::strcmp(argv[i], "--capacity-tokens") == 0)
+            opt.capacity_tokens = std::atoi(next_arg());
         else if(std::strcmp(argv[i], "--block-size") == 0)
             opt.block_size = std::atoi(next_arg());
+        else if(std::strcmp(argv[i], "--watermark-ratio") == 0)
+            opt.watermark_ratio = std::atof(next_arg());
         else if(std::strcmp(argv[i], "--policy") == 0)
         {
             const char* p = next_arg();
@@ -501,6 +567,8 @@ int main(int argc, char** argv)
             opt.sweep = true;
         else if(std::strcmp(argv[i], "--chunked-sweep") == 0)
             opt.chunked_sweep = true;
+        else if(std::strcmp(argv[i], "--phase0-sweep") == 0)
+            opt.phase0_sweep = true;
         else if(std::strcmp(argv[i], "--timed") == 0)
             opt.timed = true;
         else if(std::strcmp(argv[i], "-h") == 0 || std::strcmp(argv[i], "--help") == 0)
@@ -516,7 +584,55 @@ int main(int argc, char** argv)
         }
     }
 
+    // 按容量反推块数：block_size 扫描必须固定 token 容量，否则"更细的块"= "更少的显存"，结论反了
+    auto apply_capacity = [](BenchOptions& o)
+    {
+        if(o.capacity_tokens > 0 && o.block_size > 0)
+            o.blocks = std::max(1, o.capacity_tokens / o.block_size);
+        return o;
+    };
+    opt = apply_capacity(opt);
+
     print_header(opt.csv, opt.timed);
+
+    if(opt.phase0_sweep)
+    {
+        // Phase 0 子集：chat（高前缀复用）+ 三档内存压力，验证新指标口径是否给出预期趋势
+        // 轴：capacity_tokens（宽松 4096 / 中压 1536 / 紧张 1024）× block_size（8/16/32）× prefix（on/off）× seed
+        // 注意 watermark_ratio=0：水位的作用本来就是"避免抢占"，这里要观测抢占机制本身，
+        // 因此故意不给安全余量；宽松档 peak 仅 ~37%，水位取多少都不影响该档结果。
+        const std::vector<int> caps = {4096, 1536, 1024};
+        const std::vector<int> bss = {8, 16, 32};
+        const std::vector<uint32_t> seeds = {42, 123, 2024};
+        for(uint32_t sd : seeds)
+        {
+            for(int cap : caps)
+            {
+                for(int bs : bss)
+                {
+                    for(int pre = 0; pre < 2; ++pre)
+                    {
+                        BenchOptions o = opt;
+                        o.workload = "chat";
+                        o.seed = sd;
+                        o.capacity_tokens = cap;
+                        o.block_size = bs;
+                        o.policy = FreePolicy::LRU;
+                        o.prefix_on = (pre == 1);
+                        o.watermark_ratio = 0.0;
+                        o.chunked_prefill = false;
+                        o.token_budget = 0;
+                        o.max_num_seqs = 0;
+                        o.waiting_reserve = 0;
+                        o = apply_capacity(o);
+                        auto specs = build_workload(o);
+                        print_row(run_once(o, specs), opt.csv, opt.timed);
+                    }
+                }
+            }
+        }
+        return 0;
+    }
 
     if(opt.chunked_sweep)
     {
