@@ -235,6 +235,40 @@ This is a study project; the following are **deliberate simplifications**, not b
 
 ## Benchmark
 
+### 0. Stage cost model (`--cost-sweep`, Release build only)
+
+This engine is CPU-bound in a way real inference engines are not. Measured with steady_clock on Release/MSVC over 4 workloads:
+
+| workload | steps | sched µs/step | exec µs/step | **sched%** |
+|---|---:|---:|---:|---:|
+| `chat` | 168 | 1.19 | 0.34 | **78.0%** |
+| `sysprompt` | 251 | 1.12 | 0.28 | **79.8%** |
+| `mixed` | 375 | 1.90 | 0.31 | **85.8%** |
+| `zipf` | 249 | 0.99 | 0.29 | **77.2%** |
+
+Scheduling costs 77–86% of each step; "execution" is a single hash and a few dozen `push_back`s. A real engine is the opposite (sched ≈ 2–5%), because its execution side is a GPU forward pass. Only injecting execution delay would therefore *fake* a realistic ratio on top of an unrealistic one — so `SchedulerConfig::cost` scales **both** stages:
+
+```cpp
+struct CostModel {
+    int sched_base_us, sched_per_req_us;   // CPU: decision cost (per step + per running request)
+    int exec_base_us,  exec_per_token_us;  // GPU: per-batch + per computed token
+};
+```
+
+Default is all-zero: no waiting at all, and every functional metric (`steps`/`hit`/`evict`/`pfill`/`waste`) is bit-identical to the uninjected run.
+
+`--cost-sweep` holds the total at a constant 200 µs/step and only redistributes it, so the three rows differ *only* in how the work is interleaved:
+
+| target sched% | measured sched% | sched µs | exec µs | `inject_ratio` | wall |
+|---:|---:|---:|---:|---:|---:|
+| 5% | 6.3% | 12.3 | 182.2 | 1.000 | 54 ms |
+| 20% | 19.3% | 43.5 | 182.2 | 1.000 | 63 ms |
+| 50% | 53.6% | 105.8 | 91.4 | 1.000 | 55 ms |
+
+Identical wall time across all three is the expected result for a **serial** pipeline — and precisely what the pipelined version in §7 breaks. `inject_ratio` (achieved / requested) is a self-check on the wait primitive; anything far from 1.0 means the injection did not happen as specified.
+
+> **The wait primitive is spin-only, deliberately.** On Windows the default timer granularity is ≈15.6 ms: any path that actually enters `sleep_for` overshoots by a whole tick. Measured at 2000 µs requested: `sleep+spin` took 13,457 µs, pure spin took 2,003 µs. Pure spin stays within 3 µs from 50 µs to 20 ms. The cost is one busy core for the duration, which matches "GPU busy, CPU waiting"; on a single-core machine reduce `--cost-per-step-us`.
+
 ### 1. Prefix Caching & Eviction (`./build/kvcache_bench --sweep`)
 
 Default `seed=42`, `block_size=16`, supports `--workload sysprompt|chat|zipf|mixed`, `--blocks N`, `--policy fifo|lru`, `--prefix on|off`, `--csv`:
@@ -370,6 +404,50 @@ A fresh admission cannot use a delta: its `block_table` is empty and cached-hit 
 
 It does what it says — fewer steps are wasted waiting, and the hit rate even rises — but preemption counts double or triple, and recompute eats the gain. Same lesson as over-admission, one level down: **when the pool cannot hold the working set, starting work earlier only creates more work to throw away.** Kept as an opt-in for comparison; off by default.
 
+### 7. Double-buffered Pipeline (`--pipeline-sweep`, Release build only)
+
+Scheduling and "GPU work" can overlap only if the GPU stage produces nothing the next decision needs. In this engine the injected occupancy is a pure delay, so the fix is an ordering change — `[sample] → [commit] → [wait]` instead of `[wait] → [sample] → [commit]`. The wait then moves to a second thread:
+
+```
+slot[0] = { busy_us, state }   state ∈ {FREE, FILLED, RUNNING, DONE}
+slot[1] = { busy_us, state }
+```
+
+Main thread: `schedule()` → `execute_work()` (sample + commit) → dispatch to a free slot. Worker thread: take FILLED → RUNNING → wait `busy_us` → DONE. The main thread must see a slot DONE before reusing it, so at most two GPU jobs are in flight.
+
+`mixed`, `blocks=256`, `seed=42`, 1000 µs injected per step:
+
+| target sched% | serial | pipelined | saved | bound | **efficiency** |
+|---:|---:|---:|---:|---:|---:|
+| 5% | 279.9 ms | 265.3 ms | 14.6 ms | 16.3 ms | **0.901** |
+| 20% | 285.1 ms | 226.5 ms | 58.7 ms | 59.1 ms | **0.992** |
+| 50% | 283.2 ms | 197.1 ms | 86.1 ms | 138.4 ms | 0.622 |
+
+At 200 µs/step the same sweep gives 0.645 / 0.952 / 0.641.
+
+Efficiency is `(serial − pipelined) / min(Σ(sched+work), Σwait)` — a ratio against the theoretical ceiling, so it does not depend on which delay value was injected. In the GPU-bound regime (5–20%, where real engines live) the pipeline reaches **0.90–0.99**.
+
+The 50% row is the CPU-bound case and needs a word on why it is lower. `--pipe-attr` splits the cost:
+
+| | µs/step |
+|---|---:|
+| main: sched | 521 |
+| main: work (sample + commit) | 1.8 |
+| main: **backpressure** (spinning for a free slot) | **190** |
+| worker: busy (the "GPU") | 503 |
+| worker: idle | 213 |
+
+When `sched ≈ busy` the two threads run at nearly the same rate, so every step of jitter lands directly on the critical path — there is no slack to absorb it. Widening the queue from 2 to 4 slots cut the backpressure wait from 260 → 190 µs/step and raised this row's efficiency from **0.480 → 0.622**; the remainder is not a locking artefact (a standalone probe confirms two spinning threads get a clean 1.99× speedup on this machine).
+
+Two measurement pitfalls worth recording, because both initially produced wrong conclusions:
+
+- `bound` must be `min(Σ(sched+work), Σwait)`. Using `min(Σsched, Σwait)` understates the bound, which made efficiency look constant at ~0.48 across all three ratios and sent me chasing a non-existent fixed overhead.
+- Windows `sleep_for` cannot be used for the injected delay: default timer granularity is ≈15.6 ms, so any path that actually sleeps overshoots by a full tick (2000 µs requested → 13,457 µs measured). Pure spin stays within 3 µs from 50 µs to 20 ms, which is why `blocking_wait_us()` never sleeps.
+
+Correctness: the change only relocates *where* the wait happens, so every functional metric is bit-identical between `--pipeline on` and `off` (`steps=277 hit=0.00 evict=499 pfill=100.00 gen_tok=2955` both ways).
+
+> **Stated limitation.** This assumes the sampled token is available without waiting for the GPU — i.e. a zero-cost token round-trip. A real engine must wait for the forward's logits, which is why vLLM v1 uses speculative (async) scheduling with rollback. Treat these efficiencies as an idealized ceiling, not as numbers a production engine would reproduce. The wait primitive is also spin-only, occupying a core for its duration.
+
 ## Roadmap
 
 - [x] `examples/demo.cpp`: demonstrate prefix reuse, copy-on-write and preemption
@@ -384,6 +462,9 @@ It does what it says — fewer steps are wasted waiting, and the hit rate even r
 - [x] Decoupled `schedule()` / `execute()` (`SchedulerOutput`), removed `SWAPPED`, Chunked Prefill + Token Budget with TTFT/ITL benchmark
 - [x] Metric-validity pass: token-weighted hit rate, tail-block waste, prefill amplification; capacity-fixed block-size sweep
 - [x] Unified scheduling unit: decode is a 1-token chunk (`num_pending_tokens()`), no prefill/decode branch
+- [x] Stage cost model + measured sched/exec baseline (77–86% scheduling), spin-only injection at 1.000 accuracy
+- [x] Double-buffered pipeline offloading GPU occupancy — 0.90–0.99 efficiency when GPU-bound (Release, `--pipeline-sweep`)
+- [x] Pipeline cost attribution (`--pipe-attr`); slot count 2 → 4 lifts the CPU-bound case 0.480 → 0.622
 
 ## Disclaimer
 

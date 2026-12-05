@@ -26,6 +26,28 @@ struct BlockManagerConfig
     bool enable_prefix_caching{true}; // 是否启用前缀缓存匹配与注册
 };
 
+// 阶段成本模型：把"调度端（CPU）"与"执行端（GPU）"的开销显式化。
+// 默认全 0 = 不注入延迟，行为与原版完全一致。
+//
+// 为什么两边都要能配：实测（Release/MSVC）本引擎 sched:exec 约 78:22，
+// 而真实推理引擎通常 5:95 —— 也就是说本项目把现实中缺失的那一侧（GPU 计算）
+// 完全模拟掉了，CPU 侧反而成了主角。只调 exec 会把真实的 sched 开销淹没，
+// 得到"看起来像真实引擎"但其实是伪造出来的比例。
+struct CostModel
+{
+    // 调度端（schedule）：每次 step 的固定开销 + 每个 running 请求的遍历开销
+    int sched_base_us{0};
+    int sched_per_req_us{0};
+    // 执行端（execute）：批次固定开销 + 每个计算 token 的耗时
+    int exec_base_us{0};
+    int exec_per_token_us{0};
+
+    bool enabled() const
+    {
+        return sched_base_us > 0 || sched_per_req_us > 0 || exec_base_us > 0 || exec_per_token_us > 0;
+    }
+};
+
 // Scheduler 运行期配置
 struct SchedulerConfig
 {
@@ -46,6 +68,13 @@ struct SchedulerConfig
     // 默认关闭：实测在本模型里它只增加重算（pfill% 87% → 120%）、不减少步数，
     // 详见 docs/DEVLOG.md Day 12。需要做对照实验时再显式打开。
     bool enable_overcommit{false};
+    // 阶段成本注入（默认全 0 = 关闭）。用于让"流水线重叠"可被量化：
+    // 本引擎实测 sched 占 78%，exec 只占 22%，与真实引擎颠倒，
+    // 不注入就无法给 3b 的收益提供任何可解释的数字。
+    CostModel cost{};
+    // 双缓冲流水线：把本步的 GPU 占用时长交给执行线程，与下一步的决策重叠。
+    // 需要 cost 非 0 才有可观测收益（否则 GPU 占用为 0，重叠无从谈起）。
+    bool enable_pipeline{false};
 };
 
 // 状态枚举（已移除 SWAPPED，遵循 vLLM v1 仅保留 Recompute 路径）
@@ -268,6 +297,9 @@ struct SchedulerOutput
     int num_decode_tokens{0};  // 本步计算的生成 token 数（正常情况下 = sample_reqs.size()）
     int num_preemptions{0};    // 本步发生的抢占次数
     bool preempted{false};
+    // 本步的"GPU 占用时长"（微秒，来自 CostModel）。串行路径原地等待，
+    // 流水线路径交给执行线程，从而与下一步的决策重叠。
+    long long busy_us{0};
 
     int total_scheduled_tokens() const { return num_prefill_tokens + num_decode_tokens; }
     bool empty() const { return work.empty() && sample_reqs.empty() && aborted_promises.empty(); }
@@ -340,9 +372,27 @@ private:
     };
     std::unordered_map<int, PendingCompletion> pending_; // key = arrival_id
     std::atomic<int> unfinished{0};
-    std::atomic<long long> num_steps_{0};                             // 已执行的 step() 次数（调试用）
-    std::atomic<int> last_step_prefill_tokens_{0};                    // 最近一步计算的 prefill token 数
-    std::atomic<int> last_step_decode_tokens_{0};                     // 最近一步计算的 decode token 数
+    std::atomic<long long> num_steps_{0};          // 已执行的 step() 次数（调试用）
+    std::atomic<int> last_step_prefill_tokens_{0}; // 最近一步计算的 prefill token 数
+    std::atomic<int> last_step_decode_tokens_{0};  // 最近一步计算的 decode token 数
+    // 阶段耗时观测（纳秒，steady_clock）：只用于测量比例，不参与任何决策
+    std::atomic<long long> last_sched_ns_{0};  // 最近一步 schedule_locked() 耗时
+    std::atomic<long long> last_exec_ns_{0};   // 最近一步 execute_locked() 耗时
+    std::atomic<long long> total_sched_ns_{0}; // 累计 schedule_locked() 耗时
+    std::atomic<long long> total_exec_ns_{0};  // 累计 execute_locked() 耗时
+    std::atomic<long long> total_work_ns_{0};  // 累计 execute_work_locked() 耗时（采样+提交）
+    std::atomic<long long> total_wait_ns_{0};  // 累计 GPU 占用等待耗时
+    // 流水线开销归因（纳秒累计）：用来定位"主线每步多出的 ~257µs"到底花在哪
+    std::atomic<long long> pipe_backpressure_ns_{0}; // 主线在 pipeline_dispatch 里等槽位 free
+    std::atomic<long long> pipe_dispatch_ns_{0};     // 主线 dispatch 总耗时（含背压等待）
+    std::atomic<long long> pipe_idle_ns_{0};         // 执行线程等待 FILLED 的空闲时间
+    std::atomic<long long> pipe_handoff_ns_{0};      // 上一次 notify 到实际拿到槽的间隔（唤醒延迟）
+    std::atomic<long long> pipe_bp_spins_{0};        // 背压自旋轮数（区分"真等待"与"被抢占"）
+    // 成本注入的请求量与实际等待量（微秒），用于校验 blocking_wait 的精度
+    std::atomic<long long> inject_sched_us_req_{0};
+    std::atomic<long long> inject_exec_us_req_{0};
+    std::atomic<long long> inject_sched_us_act_{0};
+    std::atomic<long long> inject_exec_us_act_{0};
     std::vector<std::thread> workers_;                                // Worker 线程池（只负责采样）
     std::mutex pool_mutex_;                                           // 保护下面所有池状态
     std::condition_variable task_cv_;                                 // 派活：主线程通知 Worker 开始新一轮
@@ -377,7 +427,58 @@ private:
 
     // 两阶段内部实现（调用方需已持有 step_mutex_）
     SchedulerOutput schedule_locked();
+    // 执行"工作部分"（采样 + 提交 token + 收尾），不含 GPU 占用等待
+    void execute_work_locked(SchedulerOutput& output);
     void execute_locked(SchedulerOutput& output);
+
+    // ===== 双缓冲流水线 =====
+    // 槽位模型（参考用户设计）：
+    //   slot[i] = { busy_us, state }，state ∈ {FREE, FILLED, RUNNING, DONE}
+    // 主线（调度）写 slot(FILLED)，执行线程取走(RUNNING)并承担 GPU 占用，完成后置 DONE。
+    // 主线在写下一个槽之前等待其 DONE/FREE，因此最多 2 个 GPU 任务在飞。
+    // 槽位状态用原子量，两边自旋轮询而非条件变量：
+    // 实测（Release/Win11）cv 唤醒延迟约 335µs/次，恰好等于流水线相对理想值的缺口，
+    // 而两边本来就全程自旋（成本模型语义就是"GPU 在算"），用 cv 反而引入纯开销。
+    enum class PipeState : int
+    {
+        FREE = 0,
+        FILLED,
+        RUNNING,
+        DONE
+    };
+    struct PipelineSlot
+    {
+        long long busy_us{0}; // 由主线写入，state 置 FILLED 前完成（release/acquire 保证可见）
+        std::atomic<int> state{static_cast<int>(PipeState::FREE)};
+    };
+    static constexpr int kPipeSlots = 4; // 槽位数：越大可让主线跑得越超前，背压越小
+    PipelineSlot pipe_slots_[kPipeSlots];
+    std::mutex pipe_mutex_; // 仅用于 start/stop 的串行化，不在热路径上
+    std::thread pipe_thread_;
+    std::atomic<bool> pipe_stop_{false};
+    int pipe_write_idx_{0};  // 下一个写入的槽
+    int pipe_stride_{0};     // 执行线程当前处理的槽
+    bool pipe_trace_{false}; // 轨迹输出（调试用）
+    int pipe_trace_left_{0};
+
+public:
+    // 调试：打印流水线槽位轨迹（前 40 条事件）
+    void set_pipe_trace(bool on)
+    {
+        pipe_trace_ = on;
+        pipe_trace_left_ = on ? 40 : 0;
+    }
+
+private:
+    long long pipe_total_busy_us_{0};
+    // 每个槽被填充的时刻（steady_clock 纳秒时间戳），供唤醒延迟统计
+    std::atomic<long long> pipe_fill_ns_[kPipeSlots]{};
+
+    void pipeline_worker();
+    void pipeline_dispatch(SchedulerOutput& output);
+    void pipeline_drain();
+    void start_pipeline();
+    void stop_pipeline();
 
     // 立刻中止所有未完成的请求：释放块、标记 ABORTED、唤醒等待者
     void abort_all_pending();
@@ -431,6 +532,10 @@ public:
     void start_pool();
     void stop_pool();
 
+    // 停止流水线执行线程并等完所有在飞的 GPU 占用。
+    // 用 step() 驱动时需要显式调用，否则计时会被未完成的后台任务污染。
+    void stop_pipeline_thread() { stop_pipeline(); }
+
     // 收件箱、等待队列、运行队列任一非空即还有未完成的工作
     bool has_work()
     {
@@ -445,6 +550,31 @@ public:
     int last_step_prefill_tokens() const { return last_step_prefill_tokens_.load(); }
     int last_step_decode_tokens() const { return last_step_decode_tokens_.load(); }
     int last_step_scheduled_tokens() const { return last_step_prefill_tokens_.load() + last_step_decode_tokens_.load(); }
+
+    // 阶段耗时（纳秒）：sched = 决策，exec = 采样与后处理
+    long long last_sched_ns() const { return last_sched_ns_.load(); }
+    long long last_exec_ns() const { return last_exec_ns_.load(); }
+    long long total_sched_ns() const { return total_sched_ns_.load(); }
+    long long total_exec_ns() const { return total_exec_ns_.load(); }
+    long long total_work_ns() const { return total_work_ns_.load(); }
+    long long total_wait_ns() const { return total_wait_ns_.load(); }
+    // 流水线开销归因
+    long long pipe_backpressure_ns() const { return pipe_backpressure_ns_.load(); }
+    long long pipe_dispatch_ns() const { return pipe_dispatch_ns_.load(); }
+    long long pipe_idle_ns() const { return pipe_idle_ns_.load(); }
+    long long pipe_handoff_ns() const { return pipe_handoff_ns_.load(); }
+    long long pipe_bp_spins() const { return pipe_bp_spins_.load(); }
+
+    // 成本注入（默认全 0 时不做任何等待）
+    const CostModel& cost_model() const { return config_.cost; }
+    // 请求量 / 实际量（微秒）：两者接近说明 blocking_wait 精度足够
+    long long injected_sched_us_requested() const { return inject_sched_us_req_.load(); }
+    long long injected_exec_us_requested() const { return inject_exec_us_req_.load(); }
+    long long injected_sched_us_achieved() const { return inject_sched_us_act_.load(); }
+    long long injected_exec_us_achieved() const { return inject_exec_us_act_.load(); }
+    // 流水线累计 GPU 占用时长（微秒）：与 total_sched_ns()/1000 配对可算理论节省
+    long long pipeline_busy_us() const { return pipe_total_busy_us_; }
+    long long pipeline_sched_us() const { return total_sched_ns() / 1000; }
 
     void worker_loop(int id);
     void sample_batch_parallel(const std::vector<std::shared_ptr<Request>>& batch, std::vector<int>& out);

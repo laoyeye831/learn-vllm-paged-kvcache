@@ -1,5 +1,6 @@
 ﻿#include "kvcache.h"
 #include <algorithm>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <memory>
@@ -7,6 +8,48 @@
 #include <cassert>
 #include <functional>
 #include <stdexcept>
+#include <thread>
+
+namespace
+{
+using SteadyClock = std::chrono::steady_clock;
+
+inline long long ns_since(SteadyClock::time_point t0)
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(SteadyClock::now() - t0).count();
+}
+
+// 当前时刻的 steady_clock 纳秒时间戳（用于跨线程比较两次打点）
+inline long long now_ns()
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(SteadyClock::now().time_since_epoch()).count();
+}
+
+// 阻塞等待指定微秒数（成本注入用）。
+//
+// 只做纯自旋，刻意不用 sleep_for：
+//   Windows 的默认定时器粒度约 15.6ms，任何走 sleep 的路径一旦触发就必然超一个 tick。
+//   实测（VS2022 / Win11，20 次平均）：
+//     want=1000us  sleep+spin=1000us  纯spin=1000us
+//     want=2000us  sleep+spin=13457us 纯spin=2003us
+//     want=5000us  sleep+spin=10613us 纯spin=5002us
+//   即 sleep 路径在 >1ms 时偏差达 5–7 倍，会让"注入比例"完全失真。
+//   纯自旋在 50us–20ms 全量程内偏差 ≤3us。
+//
+// 代价是这段时间占用一个核。这里的语义本来就是"GPU 正在算、CPU 在等"，
+// 在 ≥2 核的机器上与真实情况一致；单核环境下请把 --cost-per-step-us 调小。
+inline void blocking_wait_us(long long us)
+{
+    if(us <= 0) return;
+    const auto deadline = SteadyClock::now() + std::chrono::microseconds(us);
+    while(SteadyClock::now() < deadline)
+    {
+        // 纯 CPU 自旋，不调 yield()/SwitchToThread()：
+        // 后者是系统调用（~100-200ns），在需要上千次迭代的等待里会显著放大偏差，
+        // 也会把时间片让给别的线程从而破坏注入精度。
+    }
+}
+} // namespace
 
 // ====== 调度策略 ======
 Scheduler::Scheduler(BlockManager& manager, int num_workers)
@@ -20,6 +63,10 @@ Scheduler::Scheduler(BlockManager& manager, SchedulerConfig config)
     if(config_.max_num_batched_tokens < 0) config_.max_num_batched_tokens = 0;
     if(config_.max_num_seqs < 0) config_.max_num_seqs = 0;
     if(config_.waiting_token_reserve < 0) config_.waiting_token_reserve = 0;
+    if(config_.cost.sched_base_us < 0) config_.cost.sched_base_us = 0;
+    if(config_.cost.sched_per_req_us < 0) config_.cost.sched_per_req_us = 0;
+    if(config_.cost.exec_base_us < 0) config_.cost.exec_base_us = 0;
+    if(config_.cost.exec_per_token_us < 0) config_.cost.exec_per_token_us = 0;
 }
 
 int Scheduler::watermark_blocks() const
@@ -347,12 +394,51 @@ void Scheduler::execute(SchedulerOutput& output)
 void Scheduler::step()
 {
     std::lock_guard<std::mutex> step_lock(step_mutex_); // 同一时刻只允许一个线程推进调度
+    if(config_.enable_pipeline)
+    {
+        // 流水线模式：本步只做决策 + 提交，GPU 占用交给执行线程
+        start_pipeline();
+        SchedulerOutput output = schedule_locked();
+        execute_work_locked(output);
+        pipeline_dispatch(output);
+        return;
+    }
     SchedulerOutput output = schedule_locked();
     execute_locked(output);
 }
 
 SchedulerOutput Scheduler::schedule_locked()
 {
+    // 阶段计时（仅观测）：覆盖整个决策阶段，含取快照、抢占与准入
+    struct StageTimer
+    {
+        std::atomic<long long>* last;
+        std::atomic<long long>* total;
+        SteadyClock::time_point t0;
+        ~StageTimer()
+        {
+            const long long ns = ns_since(t0);
+            last->store(ns, std::memory_order_relaxed);
+            total->fetch_add(ns, std::memory_order_relaxed);
+        }
+    } sched_timer{&last_sched_ns_, &total_sched_ns_, SteadyClock::now()};
+
+    // 成本注入（概念：CPU 侧的调度开销）。注入量计入上面的 sched 计时，因此
+    // 报出的 sched_us 是"真实决策 + 注入开销"，可以直接跟 exec_us 比比例。
+    if(config_.cost.sched_base_us > 0 || config_.cost.sched_per_req_us > 0)
+    {
+        long long want = static_cast<long long>(config_.cost.sched_base_us) +
+                         static_cast<long long>(config_.cost.sched_per_req_us) *
+                             static_cast<long long>(running_queue_.size());
+        if(want > 0)
+        {
+            const SteadyClock::time_point t0 = SteadyClock::now();
+            blocking_wait_us(want);
+            inject_sched_us_req_.fetch_add(want, std::memory_order_relaxed);
+            inject_sched_us_act_.fetch_add(ns_since(t0) / 1000, std::memory_order_relaxed);
+        }
+    }
+
     SchedulerOutput output;
     BlockAllocator* allocator = manager_.get_allocator();
     const int num_blocks = allocator->num_blocks();
@@ -601,7 +687,51 @@ SchedulerOutput Scheduler::schedule_locked()
 
 void Scheduler::execute_locked(SchedulerOutput& output)
 {
+    // 阶段计时（仅观测）：统计到 step_hook_ 之前为止。
+    // 刻意排除 step_hook_：那是 bench 的观测回调，不属于引擎的执行成本。
+    const SteadyClock::time_point t_exec0 = SteadyClock::now();
+
+    // 先做工作（采样 + 提交 token），再承担 GPU 占用。
+    // 顺序很关键：busy_us 是纯占位延迟、不产出任何数据，而 schedule(N+1) 需要
+    // 本步提交的 token。因此把占用等待放到最后，才能把它挪到别的线程去重叠。
+    execute_work_locked(output);
+    const long long work_ns = ns_since(t_exec0);
+    total_work_ns_.fetch_add(work_ns, std::memory_order_relaxed);
+
+    const SteadyClock::time_point t_wait0 = SteadyClock::now();
+    blocking_wait_us(output.busy_us);
+    total_wait_ns_.fetch_add(ns_since(t_wait0), std::memory_order_relaxed);
+
+    {
+        const long long ns = ns_since(t_exec0);
+        last_exec_ns_.store(ns, std::memory_order_relaxed);
+        total_exec_ns_.fetch_add(ns, std::memory_order_relaxed);
+    }
+}
+
+void Scheduler::execute_work_locked(SchedulerOutput& output)
+{
     const int cur_step = static_cast<int>(num_steps_.load());
+
+    // 计算本步的 GPU 占用时长（不在这里等待——等待由 execute_locked 串行执行，
+    // 或由流水线的执行线程并行承担）。
+    const SteadyClock::time_point t_work0 = SteadyClock::now();
+    struct WorkTimer
+    {
+        std::atomic<long long>* total;
+        SteadyClock::time_point t0;
+        ~WorkTimer() { total->fetch_add(ns_since(t0), std::memory_order_relaxed); }
+    } work_timer{&total_work_ns_, t_work0};
+
+    if(config_.cost.exec_base_us > 0 || config_.cost.exec_per_token_us > 0)
+    {
+        const long long tokens = static_cast<long long>(output.num_prefill_tokens) +
+                                 static_cast<long long>(output.num_decode_tokens);
+        const long long want = static_cast<long long>(config_.cost.exec_base_us) +
+                               static_cast<long long>(config_.cost.exec_per_token_us) * tokens;
+        output.busy_us = std::max(0LL, want);
+        if(output.busy_us > 0) inject_exec_us_req_.fetch_add(output.busy_us, std::memory_order_relaxed);
+    }
 
     // 阶段四：先跑并行采样（不持任何锁，Worker 只读 sample_reqs、各写各的下标）
     std::vector<int> new_tokens;
@@ -658,8 +788,151 @@ void Scheduler::execute_locked(SchedulerOutput& output)
     if(!finished.empty() && unfinished.load() == 0) sched_cv_.notify_all();
 }
 
+void Scheduler::start_pipeline()
+{
+    std::lock_guard<std::mutex> lk(pipe_mutex_);
+    if(pipe_thread_.joinable()) return;
+    pipe_stop_ = false;
+    pipe_write_idx_ = 0;
+    pipe_stride_ = 0;
+    pipe_total_busy_us_ = 0;
+    for(auto& s : pipe_slots_)
+        s.state.store(static_cast<int>(PipeState::FREE), std::memory_order_relaxed);
+    pipe_thread_ = std::thread(&Scheduler::pipeline_worker, this);
+}
+
+void Scheduler::stop_pipeline()
+{
+    {
+        std::lock_guard<std::mutex> lk(pipe_mutex_);
+        if(!pipe_thread_.joinable()) return;
+        pipe_stop_ = true;
+    }
+    pipe_thread_.join();
+    pipeline_drain();
+}
+
+void Scheduler::pipeline_dispatch(SchedulerOutput& output)
+{
+    const SteadyClock::time_point t_disp0 = SteadyClock::now();
+    auto& slot = pipe_slots_[pipe_write_idx_];
+
+    // 背压：自旋等槽位空出（DONE/FREE）。纯自旋，理由见 PipelineSlot 的注释。
+    const SteadyClock::time_point t_bp0 = SteadyClock::now();
+    long long bp_spins = 0;
+    while(!pipe_stop_.load(std::memory_order_relaxed))
+    {
+        const int st = slot.state.load(std::memory_order_acquire);
+        if(st == static_cast<int>(PipeState::FREE) || st == static_cast<int>(PipeState::DONE)) break;
+        ++bp_spins;
+    }
+    const long long bp_ns = ns_since(t_bp0);
+    pipe_backpressure_ns_.fetch_add(bp_ns, std::memory_order_relaxed);
+    pipe_bp_spins_.fetch_add(bp_spins, std::memory_order_relaxed);
+    if(pipe_stop_.load(std::memory_order_relaxed))
+    {
+        pipe_dispatch_ns_.fetch_add(ns_since(t_disp0), std::memory_order_relaxed);
+        return;
+    }
+
+    slot.busy_us = output.busy_us;
+    pipe_fill_ns_[pipe_write_idx_].store(now_ns(), std::memory_order_relaxed);
+    slot.state.store(static_cast<int>(PipeState::FILLED), std::memory_order_release);
+    if(pipe_trace_ && pipe_trace_left_ > 0)
+    {
+        --pipe_trace_left_;
+        fprintf(stderr, "[t=%lld] main FILL slot%d busy=%lld\n", now_ns() / 1000, pipe_write_idx_, output.busy_us);
+    }
+    pipe_write_idx_ = (pipe_write_idx_ + 1) % kPipeSlots;
+    pipe_dispatch_ns_.fetch_add(ns_since(t_disp0), std::memory_order_relaxed);
+}
+
+void Scheduler::pipeline_worker()
+{
+    while(true)
+    {
+        auto& slot = pipe_slots_[pipe_stride_];
+
+        // 自旋等 FILLED（同样避开 cv 唤醒延迟）
+        const SteadyClock::time_point t_idle0 = SteadyClock::now();
+        while(true)
+        {
+            if(pipe_stop_.load(std::memory_order_relaxed)) return;
+            if(slot.state.load(std::memory_order_acquire) == static_cast<int>(PipeState::FILLED)) break;
+        }
+        pipe_idle_ns_.fetch_add(ns_since(t_idle0), std::memory_order_relaxed);
+        pipe_handoff_ns_.fetch_add(now_ns() - pipe_fill_ns_[pipe_stride_].load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+
+        const long long busy = slot.busy_us;
+        slot.state.store(static_cast<int>(PipeState::RUNNING), std::memory_order_relaxed);
+        if(pipe_trace_)
+            fprintf(stderr, "[t=%lld]   wk RUN  slot%d busy=%lld\n", now_ns() / 1000, pipe_stride_, busy);
+
+        // 这里就是"GPU 在算"的那段时间：与主线的下一步决策重叠
+        if(busy > 0)
+        {
+            const SteadyClock::time_point t0 = SteadyClock::now();
+            blocking_wait_us(busy);
+            const long long actual_ns = ns_since(t0);
+            pipe_total_busy_us_ += busy;
+            inject_exec_us_act_.fetch_add(actual_ns / 1000, std::memory_order_relaxed);
+            last_exec_ns_.store(actual_ns, std::memory_order_relaxed);
+            total_exec_ns_.fetch_add(actual_ns, std::memory_order_relaxed);
+        }
+
+        slot.state.store(static_cast<int>(PipeState::DONE), std::memory_order_release);
+        if(pipe_trace_ && pipe_trace_left_ > 0)
+        {
+            --pipe_trace_left_;
+            fprintf(stderr, "[t=%lld]   wk DONE slot%d\n", now_ns() / 1000, pipe_stride_);
+        }
+        pipe_stride_ = (pipe_stride_ + 1) % kPipeSlots;
+    }
+}
+
+void Scheduler::pipeline_drain()
+{
+    // 等两个槽都不在 RUNNING/FILLED（即已消费完），再复位为 FREE。
+    // 自旋等待；停机路径上总耗时不超过一次 GPU 占用。
+    for(auto& s : pipe_slots_)
+    {
+        while(!pipe_stop_.load(std::memory_order_relaxed))
+        {
+            const int st = s.state.load(std::memory_order_acquire);
+            if(st != static_cast<int>(PipeState::FILLED) && st != static_cast<int>(PipeState::RUNNING)) break;
+        }
+        s.state.store(static_cast<int>(PipeState::FREE), std::memory_order_release);
+    }
+}
+
 void Scheduler::run()
 {
+    // 流水线模式：主线只做"决策 + 提交 token"，GPU 占用交给执行线程。
+    if(config_.enable_pipeline)
+    {
+        start_pipeline();
+        while(true)
+        {
+            {
+                std::unique_lock<std::mutex> lk(state_mutex_);
+                sched_cv_.wait(lk, [&]
+                               { return stop_flag_.load() || unfinished.load() > 0; });
+                if(stop_flag_.load()) break;
+            }
+            {
+                std::lock_guard<std::mutex> step_lock(step_mutex_);
+                SchedulerOutput output = schedule_locked();
+                execute_work_locked(output); // 采样 + 提交（不等待）
+                pipeline_dispatch(output);   // GPU 占用交给执行线程
+            }
+        }
+        pipeline_drain();
+        stop_pipeline();
+        abort_all_pending();
+        return;
+    }
+
     while(true)
     {
         {
