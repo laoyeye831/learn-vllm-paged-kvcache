@@ -40,7 +40,7 @@ endif()
 # ========== 测试：每个 cpp 自带 main ==========
 enable_testing()
 
-foreach(test_name IN ITEMS kvcache_phase1_3_test eviction_test scheduler_test random_pressure_test scheduler_thread_test thread_stress_test)
+foreach(test_name IN ITEMS kvcache_phase1_3_test eviction_test scheduler_test random_pressure_test scheduler_thread_test thread_stress_test bench_invariants_test)
     add_executable(${test_name} tests/${test_name}.cpp)
     target_link_libraries(${test_name} PRIVATE KV_Cache_lib)
     add_test(NAME ${test_name} COMMAND ${test_name})

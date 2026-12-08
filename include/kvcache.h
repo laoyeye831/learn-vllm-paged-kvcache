@@ -38,13 +38,22 @@ struct CostModel
     // 调度端（schedule）：每次 step 的固定开销 + 每个 running 请求的遍历开销
     int sched_base_us{0};
     int sched_per_req_us{0};
-    // 执行端（execute）：批次固定开销 + 每个计算 token 的耗时
+    // 执行端（execute）：批次前向固定开销 + 每个计算 token 的耗时
     int exec_base_us{0};
     int exec_per_token_us{0};
+    // 采样开销：按"需要采样的请求数"计费（不是 token 数）。
+    // 真实引擎里采样是 logits 处理 + top-k + RNG，随 batch 大小线性增长，
+    // 与 token 数无关；把它单列出来才能回答"采样变贵时流水线还有多少收益"。
+    //
+    // 建模位置：计入 GPU 侧占用（vLLM 的 sampler 也在 device 上）。
+    // 这意味着它与前向一样可以与下一步决策重叠——前提是异步调度
+    // （推测 1 token、哈希延后）。串行路径则是悲观上界。
+    int sample_per_req_us{0};
 
     bool enabled() const
     {
-        return sched_base_us > 0 || sched_per_req_us > 0 || exec_base_us > 0 || exec_per_token_us > 0;
+        return sched_base_us > 0 || sched_per_req_us > 0 || exec_base_us > 0 || exec_per_token_us > 0 ||
+               sample_per_req_us > 0;
     }
 };
 
@@ -109,6 +118,10 @@ struct PhysicalBlock
     uint64_t last_accessed{0}; // 分配/复活/归还为缓存块时的逻辑时钟戳
     uint64_t hash{0};          // 前缀缓存中该块对应的链式哈希
     bool has_hash{false};      // 该块当前是否登记在前缀缓存中（重新分配时清除）
+    // 登记该块内容的请求 arrival_id（-1 = 无）。
+    // 用途：区分"跨请求前缀复用"与"抢占后复用自己旧块"——后者是重算机制的副产物，
+    // 不该算进前缀缓存收益。同内容被多请求共享时保留首个登记者。
+    int owner_arrival{-1};
 
     // 侵入式双向链表指针（替代 std::list 节点，-1 表示无）
     int free_prev{-1};
@@ -225,12 +238,13 @@ private:
     std::unordered_map<uint64_t, int> hash_to_block_;
 
     // 以下指标由调度线程更新，供 step_hook 或 stop() 后读取
-    uint64_t prefix_cache_queries_{0}; // 实际 prefill 查询的满块数
-    uint64_t prefix_cache_hits_{0};    // 实际 prefill 命中的满块数
-    uint64_t prompt_tokens_{0};        // 实际 prefill 的 token 数（含抢占重算）
-    uint64_t num_registrations_{0};    // 新登记进哈希表的块数
-    uint64_t num_cow_copies_{0};       // 累计写时复制次数
-    uint64_t num_cow_tokens_{0};       // 累计写时复制搬运的 token 数
+    uint64_t prefix_cache_queries_{0};   // 实际 prefill 查询的满块数
+    uint64_t prefix_cache_hits_{0};      // 实际 prefill 命中的满块数（含自我复用）
+    uint64_t prefix_cache_self_hits_{0}; // 其中由本请求自己登记的块（重算副产物）
+    uint64_t prompt_tokens_{0};          // 实际 prefill 的 token 数（含抢占重算）
+    uint64_t num_registrations_{0};      // 新登记进哈希表的块数
+    uint64_t num_cow_copies_{0};         // 累计写时复制次数
+    uint64_t num_cow_tokens_{0};         // 累计写时复制搬运的 token 数
 
     void evict_hash_entry(int block_id, uint64_t hash);
 
@@ -246,8 +260,13 @@ public:
     {
         std::vector<int> cached_blocks; // 命中的物理块（调用方需 inc_ref）
         int num_matched_tokens{0};      // 命中的 token 数
+        // 其中"由本请求自己登记"的块数（抢占后复用自己旧块）。
+        // 传 arrival_id 才会统计；-1 表示不区分。
+        int num_self_blocks{0};
+        // 命中的 block 个数
+        int num_blocks() const { return static_cast<int>(cached_blocks.size()); }
     };
-    PrefixMatch match_prefix(const std::vector<int>& prompt_tokens);
+    PrefixMatch match_prefix(const std::vector<int>& prompt_tokens, int arrival_id = -1);
 
     // 把 request 中从第 begin 个块起、已写满的块注册进缓存（优先复用前一块哈希做到 O(1) 增量计算）
     void register_block(Request& request, int begin);
@@ -255,8 +274,10 @@ public:
     // 释放请求
     void release(Request& req);
 
-    // 记录一次真实 prefill 的前缀缓存查询/命中与 token 统计
-    void record_prefill_stats(int prompt_token_count, int query_blocks, int hit_blocks);
+    // 记录一次真实 prefill 的前缀缓存查询/命中与 token 统计。
+    // self_hit_blocks = 命中块中"本请求自己登记"的部分（抢占后复用旧块），
+    // 从跨请求收益里剔除，否则内存压力下的重算会被误算成缓存收益。
+    void record_prefill_stats(int prompt_token_count, int query_blocks, int hit_blocks, int self_hit_blocks = 0);
 
     // 记录一次 CoW（含需拷贝的槽位数 offset）
     void record_cow_copy(int copied_tokens = 0);
@@ -269,6 +290,9 @@ public:
 
     uint64_t prefix_cache_queries() const { return prefix_cache_queries_; }
     uint64_t prefix_cache_hits() const { return prefix_cache_hits_; }
+    uint64_t prefix_cache_self_hits() const { return prefix_cache_self_hits_; }
+    // 跨请求复用（剔除自我复用）
+    uint64_t prefix_cache_cross_hits() const { return prefix_cache_hits_ - prefix_cache_self_hits_; }
     uint64_t prompt_tokens() const { return prompt_tokens_; }
     uint64_t num_registrations() const { return num_registrations_; }
     uint64_t num_cow_copies() const { return num_cow_copies_; }
@@ -299,6 +323,9 @@ struct SchedulerOutput
     bool preempted{false};
     // 本步的"GPU 占用时长"（微秒，来自 CostModel）。串行路径原地等待，
     // 流水线路径交给执行线程，从而与下一步的决策重叠。
+    // busy_us = forward_us + sample_us，拆分只为归因。
+    long long forward_us{0}; // 前向：exec_base + exec_per_token × tokens
+    long long sample_us{0};  // 采样：sample_per_req × sample_reqs.size()
     long long busy_us{0};
 
     int total_scheduled_tokens() const { return num_prefill_tokens + num_decode_tokens; }
@@ -391,6 +418,7 @@ private:
     // 成本注入的请求量与实际等待量（微秒），用于校验 blocking_wait 的精度
     std::atomic<long long> inject_sched_us_req_{0};
     std::atomic<long long> inject_exec_us_req_{0};
+    std::atomic<long long> sample_us_total_{0}; // 累计采样占用量（微秒），用于归因
     std::atomic<long long> inject_sched_us_act_{0};
     std::atomic<long long> inject_exec_us_act_{0};
     std::vector<std::thread> workers_;                                // Worker 线程池（只负责采样）
@@ -570,6 +598,8 @@ public:
     // 请求量 / 实际量（微秒）：两者接近说明 blocking_wait 精度足够
     long long injected_sched_us_requested() const { return inject_sched_us_req_.load(); }
     long long injected_exec_us_requested() const { return inject_exec_us_req_.load(); }
+    // 累计采样占用量（微秒）
+    long long sample_us_total() const { return sample_us_total_.load(); }
     long long injected_sched_us_achieved() const { return inject_sched_us_act_.load(); }
     long long injected_exec_us_achieved() const { return inject_exec_us_act_.load(); }
     // 流水线累计 GPU 占用时长（微秒）：与 total_sched_ns()/1000 配对可算理论节省

@@ -43,12 +43,14 @@ struct BenchOptions
     int sched_per_req_us{0};
     int exec_base_us{0};
     int exec_per_token_us{0};
+    int sample_per_req_us{0};  // 每个需采样请求的 GPU 侧采样开销
     double cost_ratio{-1.0};   // -1 表示不启用推导
     int cost_per_step_us{200}; // 注入的总量（µs/步）
     bool cost_sweep{false};
     bool pipeline{false}; // 开启双缓冲流水线
     bool pipeline_sweep{false};
     bool pipe_attr{false}; // 输出流水线开销归因
+    bool sample_sweep{false};
     std::string workload{"zipf"};
     int num_requests{80};
     int sessions{8};
@@ -59,6 +61,7 @@ struct BenchOptions
     bool sweep{false};
     bool chunked_sweep{false};
     bool phase0_sweep{false};
+    bool matrix_sweep{false};
     bool timed{false};
 };
 
@@ -79,9 +82,11 @@ struct BenchResult
     int block_size{0};
     int capacity_tokens{0};
     uint64_t query_blocks{0};
-    uint64_t hit_blocks{0};
+    uint64_t hit_blocks{0};      // 总命中块（含自我复用）
+    uint64_t self_hit_blocks{0}; // 其中"本请求自己登记"的块（重算副产物）
     double hit_pct{0.0};
-    double hit_tok_pct{0.0};
+    double hit_tok_pct{0.0};  // token 加权，仅跨请求复用
+    double self_tok_pct{0.0}; // token 加权，自我复用
     uint64_t evictions{0};
     uint64_t revivals{0};
     int preemptions{0};
@@ -119,7 +124,8 @@ struct BenchResult
     double disp_us_per_step{0.0};
     double idle_us_per_step{0.0};
     double handoff_us_per_step{0.0};
-    double sched_pct{0.0}; // sched / (sched + exec) × 100
+    double sample_us_per_step{0.0}; // 采样占用量
+    double sched_pct{0.0};          // sched / (sched + exec) × 100
     // 成本注入精度：实际等待 / 请求等待（1.0 表示 blocking_wait 无偏差）
     double inject_ratio{0.0};
     long long inject_req_us{0};
@@ -330,6 +336,7 @@ static BenchResult run_once(const BenchOptions& opt, const std::vector<ReqSpec>&
     scfg.cost.sched_per_req_us = opt.sched_per_req_us;
     scfg.cost.exec_base_us = opt.exec_base_us;
     scfg.cost.exec_per_token_us = opt.exec_per_token_us;
+    scfg.cost.sample_per_req_us = opt.sample_per_req_us;
     scfg.enable_pipeline = opt.pipeline;
     Scheduler sched(mgr, scfg);
     sched.set_sampler(fake_sample);
@@ -441,13 +448,22 @@ static BenchResult run_once(const BenchOptions& opt, const std::vector<ReqSpec>&
     res.capacity_tokens = opt.blocks * opt.block_size;
     res.query_blocks = mgr.prefix_cache_queries();
     res.hit_blocks = mgr.prefix_cache_hits();
+    res.self_hit_blocks = mgr.prefix_cache_self_hits();
+    // 块命中率：保留"总命中"口径，便于与历史数据对比
     res.hit_pct = res.query_blocks > 0
                       ? 100.0 * static_cast<double>(res.hit_blocks) / static_cast<double>(res.query_blocks)
                       : 0.0;
+    // token 加权命中率只算"跨请求复用"：抢占后复用自己旧块是重算机制的副产物，
+    // 不是前缀缓存的收益。把它单列成 self_tok_pct。
+    const uint64_t cross_blocks = res.hit_blocks - res.self_hit_blocks;
+    const double bs = static_cast<double>(opt.block_size);
     res.hit_tok_pct = mgr.prompt_tokens() > 0
-                          ? 100.0 * static_cast<double>(res.hit_blocks * static_cast<uint64_t>(opt.block_size)) /
-                                static_cast<double>(mgr.prompt_tokens())
+                          ? 100.0 * static_cast<double>(cross_blocks) * bs / static_cast<double>(mgr.prompt_tokens())
                           : 0.0;
+    res.self_tok_pct = mgr.prompt_tokens() > 0
+                           ? 100.0 * static_cast<double>(res.self_hit_blocks) * bs /
+                                 static_cast<double>(mgr.prompt_tokens())
+                           : 0.0;
     res.evictions = alloc.num_evictions();
     res.revivals = alloc.num_revivals();
     res.preemptions = sched.num_preemptions();
@@ -504,6 +520,7 @@ static BenchResult run_once(const BenchOptions& opt, const std::vector<ReqSpec>&
         res.disp_us_per_step = static_cast<double>(sched.pipe_dispatch_ns()) / static_cast<double>(steps) / 1000.0;
         res.idle_us_per_step = static_cast<double>(sched.pipe_idle_ns()) / static_cast<double>(steps) / 1000.0;
         res.handoff_us_per_step = static_cast<double>(sched.pipe_handoff_ns()) / static_cast<double>(steps) / 1000.0;
+        res.sample_us_per_step = static_cast<double>(sched.sample_us_total()) / static_cast<double>(steps);
         res.bp_spins_per_step = static_cast<double>(sched.pipe_bp_spins()) / static_cast<double>(steps);
     }
 
@@ -523,15 +540,15 @@ static void print_header(bool csv, bool timed)
 {
     if(csv)
     {
-        printf("workload,policy,prefix,chunked,budget,blocks,block_size,capacity_tokens,q_blk,hit_blk,hit_pct,evict,revive,preempt,peak_util,steps,gen_tok,tok_per_step,avg_ttft_ms,p99_ttft_ms,itl_p50_ms,itl_p99_ms,throughput_tok_s,hit_tok_pct,prefill_tok,ideal_tok,pfill_amp_pct,preempted_tok,waste_pct,sched_us,exec_us,sched_pct,inject_req_us,inject_ratio%s\n",
+        printf("workload,policy,prefix,chunked,budget,blocks,block_size,capacity_tokens,q_blk,hit_blk,hit_pct,evict,revive,preempt,peak_util,steps,gen_tok,tok_per_step,avg_ttft_ms,p99_ttft_ms,itl_p50_ms,itl_p99_ms,throughput_tok_s,hit_tok_pct,self_tok_pct,prefill_tok,ideal_tok,pfill_amp_pct,preempted_tok,waste_pct,sched_us,exec_us,sched_pct,inject_req_us,inject_ratio%s\n",
                timed ? ",wall_ms" : "");
     }
     else
     {
-        printf("%-9s %-4s %-3s %-3s %4s %4s %6s %6s %5s %5s %4s %6s %6s %7s %7s %7s %7s %8s %7s %6s %7s %7s %7s %6s %8s %5s%s\n",
+        printf("%-9s %-4s %-3s %-3s %4s %4s %6s %6s %5s %5s %4s %6s %6s %7s %7s %7s %7s %8s %7s %6s %6s %7s %7s %7s %6s %8s %5s%s\n",
                "workload", "pol", "pre", "chk", "bgt", "blks", "hit%", "evict", "rev", "preem",
                "stps", "tok/st", "ttft", "ttft99", "itl50", "itl99", "tok/s", "peak%",
-               "hitT%", "waste%", "pfill%", "sch_us", "exe_us", "sch%", "inj_us", "inj_r", timed ? "   ms" : "");
+               "hitT%", "self%", "waste%", "pfill%", "sch_us", "exe_us", "sch%", "inj_us", "inj_r", timed ? "   ms" : "");
     }
 }
 
@@ -539,7 +556,7 @@ static void print_row(const BenchResult& r, bool csv, bool timed)
 {
     if(csv)
     {
-        printf("%s,%s,%s,%s,%d,%d,%d,%d,%llu,%llu,%.2f,%llu,%llu,%d,%.2f,%lld,%lld,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%llu,%llu,%.2f,%llu,%.2f,%.2f,%.2f,%.1f,%lld,%.3f",
+        printf("%s,%s,%s,%s,%d,%d,%d,%d,%llu,%llu,%.2f,%llu,%llu,%d,%.2f,%lld,%lld,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%llu,%llu,%.2f,%llu,%.2f,%.2f,%.2f,%.1f,%lld,%.3f",
                r.workload.c_str(), r.policy_name.c_str(), r.prefix_on ? "on" : "off",
                r.chunked_on ? "on" : "off", r.budget, r.blocks, r.block_size, r.capacity_tokens,
                static_cast<unsigned long long>(r.query_blocks), static_cast<unsigned long long>(r.hit_blocks),
@@ -547,7 +564,7 @@ static void print_row(const BenchResult& r, bool csv, bool timed)
                static_cast<unsigned long long>(r.revivals), r.preemptions, r.peak_util_pct,
                r.steps, r.gen_tokens, r.tok_per_step,
                r.avg_ttft_ms, r.p99_ttft_ms, r.itl_p50_ms, r.itl_p99_ms, r.throughput_tok_s,
-               r.hit_tok_pct,
+               r.hit_tok_pct, r.self_tok_pct,
                static_cast<unsigned long long>(r.prefill_tokens),
                static_cast<unsigned long long>(r.ideal_tokens), r.prefill_amp_pct,
                static_cast<unsigned long long>(r.preempted_tokens), r.waste_pct,
@@ -565,7 +582,7 @@ static void print_row(const BenchResult& r, bool csv, bool timed)
                static_cast<unsigned long long>(r.revivals), r.preemptions,
                r.steps, r.tok_per_step,
                r.avg_ttft_ms, r.p99_ttft_ms, r.itl_p50_ms, r.itl_p99_ms, r.throughput_tok_s,
-               r.peak_util_pct, r.hit_tok_pct, r.waste_pct, r.prefill_amp_pct,
+               r.peak_util_pct, r.hit_tok_pct, r.self_tok_pct, r.waste_pct, r.prefill_amp_pct,
                r.sched_us_per_step, r.exec_us_per_step, r.sched_pct,
                (double)r.inject_req_us, r.inject_ratio);
         if(timed) printf(" %6.1f", r.wall_ms);
@@ -600,6 +617,8 @@ static void usage(const char* argv0)
     printf("  --cost-sweep                            sweep sched ratio 5%% / 20%% / 50%% (needs Release)\n");
     printf("  --pipeline <on|off>                     double-buffered pipeline (offload GPU occupancy)\n");
     printf("  --pipeline-sweep                        serial vs pipelined at ratio 5%%/20%%/50%%\n");
+    printf("  --sample-per-req-us N                   per-request GPU sampling cost (default: 0)\n");
+    printf("  --sample-sweep                          serial vs pipelined while sampling gets expensive\n");
     printf("  --pipe-attr                             attribute per-step pipeline overhead\n");
     printf("  --requests N                            requests for sysprompt/zipf/mixed (default: 80)\n");
     printf("  --sessions N                            sessions for chat (default: 8)\n");
@@ -608,7 +627,8 @@ static void usage(const char* argv0)
     printf("  --workers N                             worker threads (default: 1)\n");
     printf("  --sweep                                 run FIFO vs LRU vs prefix-off sweep\n");
     printf("  --chunked-sweep                         run chunked prefill off vs on (TTFT/ITL/throughput)\n");
-    printf("  --phase0-sweep                          chat workload x {block_size} x {prefix} x {capacity} x {seed}\n");
+    printf("  --matrix-sweep                          full matrix: {chat,mixed} x {8,16,32} x {on,off} x 3 caps x 5 seeds\n");
+    printf("  --phase0-sweep                          legacy subset of --matrix-sweep (chat only, 3 seeds)\n");
     printf("  --csv                                   CSV output\n");
     printf("  --timed                                 include wall-clock milliseconds\n");
 }
@@ -679,6 +699,10 @@ int main(int argc, char** argv)
             opt.exec_base_us = std::atoi(next_arg());
         else if(std::strcmp(argv[i], "--exec-per-token-us") == 0)
             opt.exec_per_token_us = std::atoi(next_arg());
+        else if(std::strcmp(argv[i], "--sample-per-req-us") == 0)
+            opt.sample_per_req_us = std::atoi(next_arg());
+        else if(std::strcmp(argv[i], "--sample-sweep") == 0)
+            opt.sample_sweep = true;
         else if(std::strcmp(argv[i], "--cost-sweep") == 0)
             opt.cost_sweep = true;
         else if(std::strcmp(argv[i], "--pipeline") == 0)
@@ -710,6 +734,8 @@ int main(int argc, char** argv)
             opt.chunked_sweep = true;
         else if(std::strcmp(argv[i], "--phase0-sweep") == 0)
             opt.phase0_sweep = true;
+        else if(std::strcmp(argv[i], "--matrix-sweep") == 0)
+            opt.matrix_sweep = true;
         else if(std::strcmp(argv[i], "--timed") == 0)
             opt.timed = true;
         else if(std::strcmp(argv[i], "-h") == 0 || std::strcmp(argv[i], "--help") == 0)
@@ -733,6 +759,68 @@ int main(int argc, char** argv)
         return o;
     };
     opt = apply_capacity(opt);
+
+    if(opt.sample_sweep)
+    {
+        // 采样成本扫描：固定 sched 比例 20%，让采样从 0 涨到 200µs/请求，
+        // 看串行与流水线的墙钟如何分叉。这是"异步调度是否值得"的直接判据。
+        BenchOptions base = opt;
+        base.sample_sweep = false;
+        base.cost_ratio = -1.0;
+        base.sched_base_us = base.sched_per_req_us = 0;
+        base.exec_base_us = base.exec_per_token_us = 0;
+        base.sample_per_req_us = 0;
+        BenchResult probe = run_once(base, build_workload(base));
+
+        const int seqs = std::max(1, static_cast<int>(probe.avg_running + 0.5));
+        const int toks = std::max(1, static_cast<int>(probe.avg_sched_tokens + 0.5));
+
+        printf("sample_us/req  serial     pipelined   saved      saved%%   sched%%   efficiency\n");
+        for(int smp : {0, 20, 50, 100, 200})
+        {
+            BenchOptions o = base;
+            o.exec_per_token_us = std::max(1, opt.cost_per_step_us / toks);
+            o.exec_base_us = 0;
+            o.sched_per_req_us = std::max(1, static_cast<int>(static_cast<double>(opt.cost_per_step_us) * 0.20 / seqs + 0.5));
+            o.sample_per_req_us = smp;
+
+            BenchOptions o_serial = o;
+            o_serial.pipeline = false;
+            BenchResult rs = run_once(o_serial, build_workload(o_serial));
+
+            BenchOptions o_pipe = o;
+            o_pipe.pipeline = true;
+            BenchResult rp = run_once(o_pipe, build_workload(o_pipe));
+
+            const double steps = static_cast<double>(rs.steps);
+            const double ssum = rs.sched_us_per_step * steps / 1000.0;
+            const double wsum = rs.work_us_per_step * steps / 1000.0;
+            const double esum = rs.wait_us_per_step * steps / 1000.0;
+            const double bound = std::min(ssum + wsum, esum);
+            const double saved = rs.wall_ms - rp.wall_ms;
+            const double eff = bound > 0.0 ? saved / bound : 0.0;
+
+            if(opt.csv)
+            {
+                printf("sample-sweep,%d,%.2f,%.2f,%.2f,%.2f,%.1f,%.1f,%.1f,%.1f,%.3f\n",
+                       smp, rs.wall_ms, rp.wall_ms, saved, bound,
+                       rs.wall_ms > 0.0 ? 100.0 * saved / rs.wall_ms : 0.0,
+                       rs.sched_us_per_step, rs.sample_us_per_step,
+                       rs.wait_us_per_step - rs.sample_us_per_step, eff);
+            }
+            else
+            {
+                printf("%6d        %8.2fms %8.2fms  %7.2fms  %5.1f%%   %5.1f%%    %.3f  "
+                       "[sched=%.0f sample=%.0f fwd=%.0f]\n",
+                       smp, rs.wall_ms, rp.wall_ms, saved,
+                       rs.wall_ms > 0.0 ? 100.0 * saved / rs.wall_ms : 0.0,
+                       rs.sched_pct, eff,
+                       rs.sched_us_per_step, rs.sample_us_per_step,
+                       rs.wait_us_per_step - rs.sample_us_per_step);
+            }
+        }
+        return 0;
+    }
 
     if(opt.pipe_attr)
     {
@@ -760,8 +848,8 @@ int main(int argc, char** argv)
         const double steps = static_cast<double>(rs.steps);
         printf("=== pipeline attribution (ratio=%.2f, %lld steps) ===\n",
                o.cost_ratio, rs.steps);
-        printf("serial   : wall=%8.2fms  sched=%7.2fus  work=%5.2fus  wait=%8.2fus\n",
-               rs.wall_ms, rs.sched_us_per_step, rs.work_us_per_step, rs.wait_us_per_step);
+        printf("serial   : wall=%8.2fms  sched=%7.2fus  work=%5.2fus  wait=%8.2fus  (of which sample=%7.2fus)\n",
+               rs.wall_ms, rs.sched_us_per_step, rs.work_us_per_step, rs.wait_us_per_step, rs.sample_us_per_step);
         printf("           per-step total = %.2fus  (sched+work+wait)\n",
                rs.sched_us_per_step + rs.work_us_per_step + rs.wait_us_per_step);
         printf("pipelined: wall=%8.2fms  sched=%7.2fus  work=%5.2fus  wait=%8.2fus\n",
@@ -891,12 +979,53 @@ int main(int argc, char** argv)
         }
     }
 
+    if(opt.matrix_sweep)
+    {
+        // 完整矩阵：workload × 容量 × block_size × prefix × seed
+        //   chat  = 实验组（多轮对话，跨请求前缀复用高）
+        //   mixed = 阴性对照（每条 prompt 独立随机，跨请求复用应恒为 0）
+        // watermark_ratio=0 是故意的：水位的作用本就是"避免抢占"，要观测抢占机制本身
+        // 就不能给余量；宽松档 peak 仅 ~37%，水位取值不影响该档结果。
+        const std::vector<std::string> wls = {"chat", "mixed"};
+        const std::vector<int> caps = {4096, 1536, 1024};
+        const std::vector<int> bss = {8, 16, 32};
+        const std::vector<uint32_t> seeds = {42, 123, 2024, 9999, 65535};
+        for(const auto& wl : wls)
+        {
+            for(uint32_t sd : seeds)
+            {
+                for(int cap : caps)
+                {
+                    for(int bs : bss)
+                    {
+                        for(int pre = 0; pre < 2; ++pre)
+                        {
+                            BenchOptions o = opt;
+                            o.workload = wl;
+                            o.seed = sd;
+                            o.capacity_tokens = cap;
+                            o.block_size = bs;
+                            o.policy = FreePolicy::LRU;
+                            o.prefix_on = (pre == 1);
+                            o.watermark_ratio = 0.0;
+                            o.chunked_prefill = false;
+                            o.token_budget = 0;
+                            o.max_num_seqs = 0;
+                            o.waiting_reserve = 0;
+                            o = apply_capacity(o);
+                            auto specs = build_workload(o);
+                            print_row(run_once(o, specs), opt.csv, opt.timed);
+                        }
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+
     if(opt.phase0_sweep)
     {
-        // Phase 0 子集：chat（高前缀复用）+ 三档内存压力，验证新指标口径是否给出预期趋势
-        // 轴：capacity_tokens（宽松 4096 / 中压 1536 / 紧张 1024）× block_size（8/16/32）× prefix（on/off）× seed
-        // 注意 watermark_ratio=0：水位的作用本来就是"避免抢占"，这里要观测抢占机制本身，
-        // 因此故意不给安全余量；宽松档 peak 仅 ~37%，水位取多少都不影响该档结果。
+        // 向后兼容：旧的 Phase 0 子集（仅 chat / 3 seed）
         const std::vector<int> caps = {4096, 1536, 1024};
         const std::vector<int> bss = {8, 16, 32};
         const std::vector<uint32_t> seeds = {42, 123, 2024};

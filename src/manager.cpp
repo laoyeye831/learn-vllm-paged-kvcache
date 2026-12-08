@@ -95,12 +95,15 @@ void BlockManager::register_block(Request& request, int begin)
         auto& block = allocator_->get_block(physical_block_id);
         block.hash = seed;
         block.has_hash = true;
+        // 只在首次登记时记录归属：同内容被别的请求复用时保留原登记者，
+        // 这样"命中的块是不是自己产出的"才有判据
+        if(block.owner_arrival < 0) block.owner_arrival = request.arrival_id;
         ++num_registrations_;
     }
     request.num_cached_blocks = std::max(request.num_cached_blocks, full_block_nums);
 }
 
-BlockManager::PrefixMatch BlockManager::match_prefix(const std::vector<int>& prompt_tokens)
+BlockManager::PrefixMatch BlockManager::match_prefix(const std::vector<int>& prompt_tokens, int arrival_id)
 {
     PrefixMatch matched;
     if(!config_.enable_prefix_caching) return matched;
@@ -123,6 +126,7 @@ BlockManager::PrefixMatch BlockManager::match_prefix(const std::vector<int>& pro
         }
         matched.cached_blocks.push_back(it->second);
         matched.num_matched_tokens += blk_size;
+        if(arrival_id >= 0 && block.owner_arrival == arrival_id) ++matched.num_self_blocks;
     }
     return matched;
 }
@@ -140,11 +144,12 @@ void BlockManager::release(Request& req)
     req.num_cached_blocks = 0;
 }
 
-void BlockManager::record_prefill_stats(int prompt_token_count, int query_blocks, int hit_blocks)
+void BlockManager::record_prefill_stats(int prompt_token_count, int query_blocks, int hit_blocks, int self_hit_blocks)
 {
     if(prompt_token_count > 0) prompt_tokens_ += static_cast<uint64_t>(prompt_token_count);
     if(query_blocks > 0) prefix_cache_queries_ += static_cast<uint64_t>(query_blocks);
     if(hit_blocks > 0) prefix_cache_hits_ += static_cast<uint64_t>(hit_blocks);
+    if(self_hit_blocks > 0) prefix_cache_self_hits_ += static_cast<uint64_t>(self_hit_blocks);
 }
 
 void BlockManager::record_cow_copy(int copied_tokens)

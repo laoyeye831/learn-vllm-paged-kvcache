@@ -106,6 +106,7 @@ BlockAllocator::AllocOutcome BlockAllocator::allocate_ex()
     b.ref_count = 1;
     b.has_hash = false; // 先读出 evicted_hash 再清空，防止幽灵条目
     b.hash = 0;
+    b.owner_arrival = -1;
     b.last_accessed = ++access_clock_;
     ++num_allocations_;
     return out;

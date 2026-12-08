@@ -67,6 +67,7 @@ Scheduler::Scheduler(BlockManager& manager, SchedulerConfig config)
     if(config_.cost.sched_per_req_us < 0) config_.cost.sched_per_req_us = 0;
     if(config_.cost.exec_base_us < 0) config_.cost.exec_base_us = 0;
     if(config_.cost.exec_per_token_us < 0) config_.cost.exec_per_token_us = 0;
+    if(config_.cost.sample_per_req_us < 0) config_.cost.sample_per_req_us = 0;
 }
 
 int Scheduler::watermark_blocks() const
@@ -569,8 +570,9 @@ SchedulerOutput Scheduler::schedule_locked()
             waiting_queue_.pop_front();
 
             const int total_prompt = static_cast<int>(temp->all_tokens.size());
-            // 只算一次 match_prefix，复用到 prefill_chunk() 避免重复哈希
-            auto match = manager_.match_prefix(temp->all_tokens);
+            // 只算一次 match_prefix，复用到 prefill_chunk() 避免重复哈希。
+            // 传 arrival_id 才能区分"跨请求复用"与"抢占后复用自己旧块"。
+            auto match = manager_.match_prefix(temp->all_tokens, temp->arrival_id);
 
             // 由前缀匹配结果推导本步 chunk 大小与所需块数。
             // 返回 -1 表示 token 预算已耗尽。
@@ -629,7 +631,7 @@ SchedulerOutput Scheduler::schedule_locked()
                 ++output.num_preemptions;
                 scrub_scheduled(output, victim);
                 // 抢占可能让"原本被他人共享的命中块"变成空闲块，active_hit 随之改变，必须重算
-                match = manager_.match_prefix(temp->all_tokens);
+                match = manager_.match_prefix(temp->all_tokens, temp->arrival_id);
                 block_needed = compute_need(match);
             }
 
@@ -723,14 +725,21 @@ void Scheduler::execute_work_locked(SchedulerOutput& output)
         ~WorkTimer() { total->fetch_add(ns_since(t0), std::memory_order_relaxed); }
     } work_timer{&total_work_ns_, t_work0};
 
-    if(config_.cost.exec_base_us > 0 || config_.cost.exec_per_token_us > 0)
+    if(config_.cost.exec_base_us > 0 || config_.cost.exec_per_token_us > 0 ||
+       config_.cost.sample_per_req_us > 0)
     {
         const long long tokens = static_cast<long long>(output.num_prefill_tokens) +
                                  static_cast<long long>(output.num_decode_tokens);
-        const long long want = static_cast<long long>(config_.cost.exec_base_us) +
-                               static_cast<long long>(config_.cost.exec_per_token_us) * tokens;
-        output.busy_us = std::max(0LL, want);
+        const long long fwd = static_cast<long long>(config_.cost.exec_base_us) +
+                              static_cast<long long>(config_.cost.exec_per_token_us) * tokens;
+        // 采样按"请求数"计费：prefill 中途的步骤不采样，成本自然为 0
+        const long long smp = static_cast<long long>(config_.cost.sample_per_req_us) *
+                              static_cast<long long>(output.sample_reqs.size());
+        output.forward_us = std::max(0LL, fwd);
+        output.sample_us = std::max(0LL, smp);
+        output.busy_us = output.forward_us + output.sample_us;
         if(output.busy_us > 0) inject_exec_us_req_.fetch_add(output.busy_us, std::memory_order_relaxed);
+        if(output.sample_us > 0) sample_us_total_.fetch_add(output.sample_us, std::memory_order_relaxed);
     }
 
     // 阶段四：先跑并行采样（不持任何锁，Worker 只读 sample_reqs、各写各的下标）

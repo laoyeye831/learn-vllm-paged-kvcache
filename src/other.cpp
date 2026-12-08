@@ -34,10 +34,11 @@ bool prefill(const std::vector<int>& prompt_tokens, Request& request, BlockManag
     // 复用调度器阶段三已算好的匹配结果，避免同一步内重复哈希与重复记账
     BlockManager::PrefixMatch local_match;
     const BlockManager::PrefixMatch& matched =
-        precomputed_match ? *precomputed_match : (local_match = manager.match_prefix(prompt_tokens));
+        precomputed_match ? *precomputed_match
+                          : (local_match = manager.match_prefix(prompt_tokens, request.arrival_id));
     int matched_blocks_num = static_cast<int>(matched.cached_blocks.size());
     int full_query_blocks = N / blk_size;
-    manager.record_prefill_stats(N, full_query_blocks, matched_blocks_num);
+    manager.record_prefill_stats(N, full_query_blocks, matched_blocks_num, matched.num_self_blocks);
 
     // 先将复用块加入block_table，并inc_ref
     for(auto id : matched.cached_blocks)
@@ -95,7 +96,8 @@ bool prefill_chunk(Request& request, int num_new_tokens, BlockManager& manager,
 
         BlockManager::PrefixMatch local_match;
         const BlockManager::PrefixMatch& matched =
-            precomputed_match ? *precomputed_match : (local_match = manager.match_prefix(request.all_tokens));
+            precomputed_match ? *precomputed_match
+                              : (local_match = manager.match_prefix(request.all_tokens, request.arrival_id));
         const int matched_blocks_num = static_cast<int>(matched.cached_blocks.size());
         const int cached_tokens = matched.num_matched_tokens;
         const int uncached_tokens = std::max(0, total_tokens - cached_tokens);
@@ -103,7 +105,8 @@ bool prefill_chunk(Request& request, int num_new_tokens, BlockManager& manager,
         const int new_len = cached_tokens + chunk_new;
         const int target_blocks = (new_len + blk_size - 1) / blk_size;
 
-        manager.record_prefill_stats(total_tokens, total_tokens / blk_size, matched_blocks_num);
+        manager.record_prefill_stats(total_tokens, total_tokens / blk_size, matched_blocks_num,
+                                     matched.num_self_blocks);
 
         request.block_table.reserve(target_blocks);
         for(int id : matched.cached_blocks)
